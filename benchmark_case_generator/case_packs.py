@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from benchmark_case_generator import __version__
-from benchmark_case_generator.client import ModelClient, TransportCleanupError
+from benchmark_case_generator.client import InferenceSettingsError, ModelClient, TransportCleanupError
 from benchmark_case_generator.lifecycle import GenerationCancelled
 
 
@@ -803,22 +803,11 @@ class EvaluationPackGenerator:
                         f"Generating {case.case_id} (attempt {attempt}/{self.max_retries})...",
                     )
                 try:
+                    limit = getattr(getattr(self.client, "config", None), "max_tokens", None)
                     response = self.client.chat_completion(
                         messages=self._messages(case, prior),
                         cancel_requested=cancel_requested,
-                        max_tokens=min(
-                            1024,
-                            max(
-                                128,
-                                int(
-                                    getattr(
-                                        getattr(self.client, "config", None),
-                                        "max_tokens",
-                                        1024,
-                                    )
-                                ),
-                            ),
-                        ),
+                        max_tokens=1024 if limit is None else min(1024, int(limit)),
                     )
                     if is_cancelled():
                         raise PackGenerationCancelled()
@@ -835,7 +824,7 @@ class EvaluationPackGenerator:
                         accepted_prompts=prior,
                     )
                     break
-                except (PackGenerationCancelled, TransportCleanupError):
+                except (PackGenerationCancelled, TransportCleanupError, InferenceSettingsError):
                     raise
                 except GenerationCancelled:
                     raise PackGenerationCancelled() from None

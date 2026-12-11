@@ -10,7 +10,7 @@ from typing import Optional
 from urllib.parse import urlsplit, urlunsplit
 
 from .models import CasePlan, GeneratedCase, ExpectedConclusion, Difficulty
-from .client import ModelClient, TransportCleanupError
+from .client import InferenceSettingsError, ModelClient, TransportCleanupError
 from .diversity import DiversityTracker, extract_code_from_markdown
 from .lifecycle import (
     GenerationCancelled,
@@ -320,6 +320,12 @@ class CaseGenerator:
                 "output_dir": str(self.output.output_dir.expanduser().resolve()),
             }
         )
+        for field in ("reasoning_effort", "reasoning_budget_tokens"):
+            value = getattr(self.client.config, field, None)
+            if value is not None:
+                config[field] = value
+            else:
+                config.pop(field, None)
         return config
 
     @classmethod
@@ -431,7 +437,7 @@ class CaseGenerator:
             try:
                 plan_response = self._request_case_plan(conclusion, language, difficulty)
                 self.control.check()
-            except (GenerationCancelled, TransportCleanupError):
+            except (GenerationCancelled, TransportCleanupError, InferenceSettingsError):
                 raise
             except Exception:
                 print(f"  Plan generation error (attempt {plan_attempts})")
@@ -482,7 +488,7 @@ class CaseGenerator:
                     difficulty,
                 )
                 self.control.check()
-            except (GenerationCancelled, TransportCleanupError):
+            except (GenerationCancelled, TransportCleanupError, InferenceSettingsError):
                 raise
             except Exception:
                 print(f"  Plan recovery error (attempt {plan_attempts})")
@@ -580,7 +586,7 @@ class CaseGenerator:
                 self.control.check()
                 return case
 
-            except (GenerationCancelled, TransportCleanupError):
+            except (GenerationCancelled, TransportCleanupError, InferenceSettingsError):
                 raise
             except Exception:
                 print(f"  Full case error (attempt {attempt + 1})")
@@ -626,7 +632,7 @@ class CaseGenerator:
                 temperature=temperature,
                 cancel_requested=lambda: self.control.stop_requested,
             )
-        except TransportCleanupError:
+        except (TransportCleanupError, InferenceSettingsError):
             raise
         except Exception:
             # If Stop arrived during the synchronous call, cancellation takes

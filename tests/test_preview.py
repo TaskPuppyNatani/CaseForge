@@ -16,7 +16,7 @@ from benchmark_case_generator.case_packs import (
     PromptStyle,
     build_contested_claims_pack,
 )
-from benchmark_case_generator.client import ClientConfig
+from benchmark_case_generator.client import ClientConfig, LEGACY_MAX_TOKENS
 from benchmark_case_generator.models import CasePlan, Difficulty, ExpectedConclusion, GeneratedCase
 from benchmark_case_generator.storage import GeneratorState, OutputManager
 from benchmark_case_generator.theme import BRANDING_GREEN, BRANDING_PURPLE
@@ -140,6 +140,31 @@ def add_cases(window, *cases):
     for case in cases:
         window._add_case_to_table(case)
         window._generated_cases.append(case)
+
+
+def test_gui_exposes_provider_controls_and_strata_provider_defaults(window):
+    assert window.provider_profile_combo.currentData() == "openai-compatible"
+    assert window.reasoning_effort_combo.currentData() is None
+    off_index = window.reasoning_effort_combo.findData("none")
+    assert off_index >= 0
+    assert window.reasoning_effort_combo.itemText(off_index) == "Off"
+    assert window.thinking_budget_input.text() == ""
+    assert window.max_output_tokens_input.text() == str(LEGACY_MAX_TOKENS)
+
+    default_config = window._get_client_config()
+    assert default_config.api_key is None
+    assert default_config.max_tokens == LEGACY_MAX_TOKENS
+
+    window.provider_profile_combo.setCurrentIndex(
+        window.provider_profile_combo.findData("strata")
+    )
+    window.thinking_budget_input.clear()
+    window.max_output_tokens_input.clear()
+    strata_config = window._get_client_config()
+    assert strata_config.provider_profile == "strata"
+    assert strata_config.reasoning_effort is None
+    assert strata_config.reasoning_budget_tokens is None
+    assert strata_config.max_tokens is None
 
 
 def test_one_selected_row_resolves_to_one_case(window):
@@ -640,6 +665,32 @@ def test_gui_disables_incompatible_resume_and_keeps_credentials_private(
         qapp.processEvents()
 
 
+def test_changed_thinking_budget_keeps_resume_available_and_explains_scope(window, qapp):
+    window._resume_timer.stop()
+    window.provider_profile_combo.setCurrentIndex(
+        window.provider_profile_combo.findData("strata")
+    )
+    window.thinking_budget_input.setText("128")
+    (run_id,) = seed_incomplete_batches(window, [(2, [], "stopped")])
+
+    wait_for_resume_run(window, qapp, run_id)
+    assert window.resume_btn.isEnabled()
+    assert window._resume_runs[run_id]["incompatibility"] == ""
+
+    window.thinking_budget_input.setText("256")
+    wait_for_resume_run(window, qapp, run_id)
+    assert window._resume_runs[run_id]["execution_changed"]
+    assert not window._resume_runs[run_id]["incompatibility"]
+    assert window.resume_btn.isEnabled()
+    assert "only for remaining cases" in window.resume_status.text()
+
+    window.thinking_budget_input.setText("128")
+    wait_for_resume_run(window, qapp, run_id)
+    assert window._resume_runs[run_id]["incompatibility"] == ""
+    assert not window._resume_runs[run_id]["execution_changed"]
+    assert window.resume_btn.isEnabled()
+
+
 def test_gui_legacy_cases_have_no_resume_batch(window, qapp):
     state = GeneratorState(window._settings["state_file"])
     case = make_case(1)
@@ -675,9 +726,14 @@ def test_builtin_pack_generate_starts_provider_worker_and_disables_export(
             starts.append("started")
 
     monkeypatch.setattr(gui, "EvaluationPackWorker", FakeWorker)
+    window.provider_profile_combo.setCurrentIndex(window.provider_profile_combo.findData("strata"))
+    window.max_output_tokens_input.setText("16384")
+    window.thinking_budget_input.setText("2048")
     window._generate_selected_pack()
 
     assert starts[0][0].model == window.model_input.text()
+    assert starts[0][0].max_tokens == 4096
+    assert starts[0][0].reasoning_budget_tokens is None
     assert starts[0][1].is_frozen is False
     assert starts[0][2] == window.retries_spin.value()
     assert starts[-1] == "started"
@@ -1083,6 +1139,59 @@ def test_gui_settings_save_excludes_api_key_but_persists_ordinary_settings(
         assert reloaded.api_key_input.text() == ""
         assert reloaded.model_input.text() == "coverage-model"
         assert reloaded.base_url_input.text() == "https://example.test/v1"
+    finally:
+        reloaded.close()
+        reloaded.deleteLater()
+
+
+def test_gui_persists_inference_settings_without_credentials(window, monkeypatch):
+    class FakeSignal:
+        def connect(self, _slot):
+            pass
+
+    class FakeWorker:
+        def __init__(self, **kwargs):
+            self.progress = FakeSignal()
+            self.case_generated = FakeSignal()
+            self.generation_complete = FakeSignal()
+            self.generation_stopped = FakeSignal()
+            self.error_occurred = FakeSignal()
+            self.finished = FakeSignal()
+            self.client_config = kwargs["client_config"]
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(gui, "GenerationWorker", FakeWorker)
+    window.provider_profile_combo.setCurrentIndex(
+        window.provider_profile_combo.findData("strata")
+    )
+    window.reasoning_effort_combo.setCurrentIndex(
+        window.reasoning_effort_combo.findData("high")
+    )
+    window.thinking_budget_input.setText("0")
+    window.max_output_tokens_input.clear()
+
+    window._start_generation()
+
+    saved = json.loads(gui.settings_file().read_text(encoding="utf-8"))
+    assert saved["provider_profile"] == "strata"
+    assert saved["reasoning_effort"] == "high"
+    assert saved["reasoning_budget_tokens"] == 0
+    assert saved["max_tokens"] is None
+    assert "api_key" not in saved
+    assert window._current_config.api_key is None
+
+    reloaded = gui.CaseForgeWindow()
+    try:
+        assert reloaded.provider_profile_combo.currentData() == "strata"
+        assert reloaded.reasoning_effort_combo.currentData() == "high"
+        assert reloaded.thinking_budget_input.text() == "0"
+        assert reloaded.max_output_tokens_input.text() == ""
+        assert reloaded.api_key_input.text() == ""
     finally:
         reloaded.close()
         reloaded.deleteLater()

@@ -1116,6 +1116,23 @@ class TestGenerationCancellation:
             persisted.set_run_status("stopped")
 
         resume_client = MockModelClient(plans[1:], markdown[1:])
+        resume_client.config = ClientConfig(
+            model="mock-model", provider_profile="strata", max_tokens=16384, reasoning_effort="none",
+        )
+        new_control = GenerationControl()
+        paused, paused_state, _ = _durable_generator(tmp_path, resume_client, new_control)
+
+        def stop_resumed_run():
+            new_control.request_stop()
+            new_control.check()
+
+        with pytest.raises(GenerationCancelled):
+            paused.generate_cases(2, resume=True, resume_run_id=original_run_id,
+                                  before_generation=stop_resumed_run)
+        assert not resume_client.requests
+        assert paused_state.active_run["status"] == "stopped"
+        assert paused_state.case_count == 1
+
         resume_generator, resume_state, resume_output = _durable_generator(
             tmp_path, resume_client
         )
@@ -1127,6 +1144,10 @@ class TestGenerationCancellation:
         assert resume_state.case_count == 2
         assert len(list(resume_output.output_dir.glob("*.md"))) == 2
         assert resume_state.active_run["status"] == "completed"
+        assert resume_state.active_run["execution_history"] == [
+            {"start": 0, "max_tokens": 4096, "reasoning_effort": None, "reasoning_budget_tokens": None},
+            {"start": 1, "max_tokens": 16384, "reasoning_effort": "none", "reasoning_budget_tokens": None},
+        ]
 
     def test_failed_provider_error_is_not_printed_or_retried_after_stop(self, tmp_path, capsys):
         class FailingClient:

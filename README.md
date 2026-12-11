@@ -117,6 +117,32 @@ CaseForge supports any OpenAI-compatible chat completions endpoint:
 - API Key: enter it in the graphical field; it is not saved
 - API Key Env: optional environment-variable fallback, e.g., `OPENAI_API_KEY`
 
+### Inference settings and saved batches
+
+CaseForge defaults to 4,096 maximum output tokens. The maximum output field
+controls the total generated tokens per software-case request, including
+reasoning tokens on Strata. The model's context capacity also includes the
+prompt. A provider may shorten the requested limit to fit that capacity.
+
+Select the **Strata (reasoning-capable model)** profile for a Strata endpoint
+and a model that honors its reasoning controls. Leave a field at **Provider
+Default** to omit that override. An explicit thinking budget limits internal
+reasoning within the output limit. Zero removes the thinking cap. **Off**
+requests disabled reasoning. Strata maps High and XHigh to the same level on
+Qwen. CaseForge records the requested settings, and model templates determine
+their actual effect. Built-in evaluation packs retain their existing request
+limits and do not inherit these software-case overrides.
+
+You can change the output limit, reasoning effort, or thinking budget when
+resuming a compatible batch. CaseForge retains the original fingerprint and
+records each change in private state at the number of already committed
+cases. A case uses the last settings entry whose starting count precedes its
+one-based position in the batch. Recovery finalizes any pending case under its
+previous settings before a new entry applies. The model, endpoint, output
+folder, case selection settings, and original batch size must still match.
+For older runs, CaseForge allows an adjustment only when it can prove the
+previous settings against the saved fingerprint.
+
 ## Diversity Rules
 
 CaseForge rejects candidates that reuse substantially the same:

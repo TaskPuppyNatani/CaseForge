@@ -84,6 +84,9 @@ _CREDENTIAL_SUFFIXES = (
     "auth_token",
     "token",
 )
+_EXECUTION_SETTINGS = ("max_tokens", "reasoning_effort", "reasoning_budget_tokens")
+_REASONING_EFFORTS = {"none", "low", "medium", "high", "xhigh"}
+_LEGACY_MAX_TOKENS = 4096
 
 
 def _fsync_directory(directory: Path) -> None:
@@ -211,6 +214,147 @@ def _secret_free_fingerprint_config(config: dict) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _execution_settings(config: dict) -> dict:
+    """Return validated, effective request settings without benchmark fields."""
+    if not isinstance(config, dict):
+        raise ValueError("Generation configuration must be an object")
+    max_tokens = config.get("max_tokens")
+    if max_tokens is not None and (
+        not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens < 1
+    ):
+        raise ValueError("max_tokens must be a positive integer or None")
+
+    reasoning_effort = config.get("reasoning_effort")
+    if reasoning_effort is not None and (
+        not isinstance(reasoning_effort, str) or reasoning_effort not in _REASONING_EFFORTS
+    ):
+        raise ValueError("reasoning_effort must be none, low, medium, high, or xhigh")
+
+    reasoning_budget = config.get("reasoning_budget_tokens")
+    if reasoning_budget is not None and (
+        not isinstance(reasoning_budget, int)
+        or isinstance(reasoning_budget, bool)
+        or reasoning_budget < 0
+    ):
+        raise ValueError("reasoning_budget_tokens must be a nonnegative integer")
+
+    return {
+        "max_tokens": max_tokens,
+        "reasoning_effort": reasoning_effort,
+        "reasoning_budget_tokens": reasoning_budget,
+    }
+
+
+def _run_fingerprints(config: dict) -> tuple[str, str, str, dict]:
+    """Return exact, benchmark-only, and legacy-default hashes plus settings."""
+    settings = _execution_settings(config)
+    exact_fingerprint = _secret_free_fingerprint_config(config)
+    benchmark_config = {key: value for key, value in config.items() if key not in _EXECUTION_SETTINGS}
+    benchmark_fingerprint = _secret_free_fingerprint_config(benchmark_config)
+    legacy_config = dict(benchmark_config, max_tokens=_LEGACY_MAX_TOKENS)
+    legacy_fingerprint = _secret_free_fingerprint_config(legacy_config)
+    return exact_fingerprint, benchmark_fingerprint, legacy_fingerprint, settings
+
+
+def _validate_execution_history(run: dict) -> None:
+    benchmark_fingerprint = run.get("benchmark_fingerprint")
+    history = run.get("execution_history")
+    has_fingerprint = "benchmark_fingerprint" in run
+    has_history = "execution_history" in run
+    if not has_fingerprint and not has_history:
+        return  # Original schema: the full config fingerprint is the only proof.
+    if (
+        not has_fingerprint
+        or not has_history
+        or not isinstance(benchmark_fingerprint, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", benchmark_fingerprint)
+        or not isinstance(history, list)
+        or not history
+    ):
+        raise ValueError("execution provenance is malformed")
+
+    previous_start = -1
+    previous_settings = None
+    for entry in history:
+        if not isinstance(entry, dict) or set(entry) != {
+            "start", "max_tokens", "reasoning_effort", "reasoning_budget_tokens"
+        }:
+            raise ValueError("execution history entry is malformed")
+        start = entry["start"]
+        max_tokens = entry["max_tokens"]
+        effort = entry["reasoning_effort"]
+        budget = entry["reasoning_budget_tokens"]
+        if (
+            not isinstance(start, int)
+            or isinstance(start, bool)
+            or start < 0
+            or start > len(run["completed"])
+            or start < previous_start
+            or (max_tokens is not None and (
+                not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens < 1
+            ))
+            or (effort is not None and (
+                not isinstance(effort, str) or effort not in _REASONING_EFFORTS
+            ))
+            or (budget is not None and (
+                not isinstance(budget, int) or isinstance(budget, bool) or budget < 0
+            ))
+        ):
+            raise ValueError("execution history entry is malformed")
+        settings = {key: entry[key] for key in _EXECUTION_SETTINGS}
+        if previous_settings == settings:
+            raise ValueError("execution history contains an unchanged transition")
+        previous_start = start
+        previous_settings = settings
+    if history[0]["start"] != 0:
+        raise ValueError("execution history does not establish initial settings")
+
+
+def _assess_run_compatibility(run: dict, fingerprints: tuple[str, str, str, dict]) -> dict:
+    """Assess compatibility once for discovery and for a writer resume."""
+    exact_fingerprint, benchmark_fingerprint, legacy_fingerprint, current_settings = fingerprints
+    if "benchmark_fingerprint" in run:
+        if run["benchmark_fingerprint"] != benchmark_fingerprint:
+            return {
+                "compatible": False,
+                "execution_changed": False,
+                "mismatch": "Match the original endpoint, output folder and non-execution generation settings.",
+            }
+        previous_settings = {key: run["execution_history"][-1][key] for key in _EXECUTION_SETTINGS}
+    else:
+        # Old records hashed every field. Permit a settings change only if the
+        # caller can prove either the exact old config or the historical 4096
+        # default with no reasoning settings.
+        if exact_fingerprint == run["config_fingerprint"]:
+            previous_settings = current_settings
+        elif legacy_fingerprint == run["config_fingerprint"]:
+            previous_settings = {
+                "max_tokens": _LEGACY_MAX_TOKENS,
+                "reasoning_effort": None,
+                "reasoning_budget_tokens": None,
+            }
+        else:
+            return {
+                "compatible": False,
+                "execution_changed": False,
+                "mismatch": (
+                    "Match the original endpoint, output folder and non-execution settings; "
+                    "legacy execution settings cannot be verified."
+                ),
+            }
+    return {
+        "compatible": True,
+        "execution_changed": previous_settings != current_settings,
+        "previous_settings": previous_settings,
+        "current_settings": current_settings,
+        "benchmark_fingerprint": benchmark_fingerprint,
+    }
+
+
+def _execution_history_entry(start: int, settings: dict) -> dict:
+    return {"start": start, **settings}
+
+
 class GeneratorState:
     """Manages private ground truth, run metadata, and recoverable case commits."""
 
@@ -309,6 +453,7 @@ class GeneratorState:
                 or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
             ):
                 raise ValueError("run metadata is malformed")
+            _validate_execution_history(run)
             ids.add(run_id)
             assigned.update(completed)
         active_id = data.get("active_run_id")
@@ -392,6 +537,7 @@ class GeneratorState:
 
     def inspect_incomplete_runs(self, output, config, model):
         """Check recovery and compatibility without publishing or saving state."""
+        fingerprints = _run_fingerprints(config)
         if not output.output_dir.is_dir():
             self.load()
             if self._data.get("pending_case") or any(
@@ -404,7 +550,6 @@ class GeneratorState:
         with self._locked_output(output, create_dirs=False):
             self.load()
             self._recover_pending_case(output, inspect_only=True)
-            fingerprint = _secret_free_fingerprint_config(config)
             pending = self._data.get("pending_case") or {}
             summaries = []
             for run in self._data.get("generation_runs", []):
@@ -414,17 +559,23 @@ class GeneratorState:
                 recover_pending = run["run_id"] == pending.get("run_id")
                 if completed == run["total"] and not recover_pending:
                     continue
+                assessment = None
                 if self.model_identifier not in (None, model):
                     reason = "Select the original model."
-                elif run["config_fingerprint"] != fingerprint:
-                    reason = "Match the original endpoint, output folder and generation settings."
                 else:
-                    reason = ""
+                    assessment = _assess_run_compatibility(run, fingerprints)
+                    reason = assessment.get("mismatch", "")
+                execution_changed = bool(
+                    assessment
+                    and assessment.get("compatible", False)
+                    and assessment["execution_changed"]
+                )
                 summaries.append(dict(
                     run_id=run["run_id"], created_at=run.get("created_at"),
                     total=run["total"], completed=completed, status=run["status"],
                     interrupted=run["status"] in _LIVE_RUN_STATUSES,
                     pending=recover_pending, model=self.model_identifier, incompatibility=reason,
+                    execution_changed=execution_changed,
                 ))
             return summaries
 
@@ -435,7 +586,8 @@ class GeneratorState:
             raise StateRecoveryError("Reopen the writer to recover the pending case first.")
         if not isinstance(count, int) or isinstance(count, bool) or count < 1:
             raise ValueError("Generation case count must be a positive integer")
-        fingerprint = _secret_free_fingerprint_config(config)
+        fingerprints = _run_fingerprints(config)
+        fingerprint, benchmark_fingerprint, _, current_settings = fingerprints
         if run_id is not None and not resume:
             raise ValueError("A run identifier can only be selected when resuming")
         run = self.active_run
@@ -444,10 +596,20 @@ class GeneratorState:
         if resume:
             if run is None:
                 raise ValueError("There is no generation batch available to resume")
-            if run["config_fingerprint"] != fingerprint or run["total"] != count:
+            assessment = _assess_run_compatibility(run, fingerprints)
+            if not assessment["compatible"] or run["total"] != count:
                 raise ValueError("Cannot resume this batch with a different generation configuration")
             if run["status"] == "completed":
                 return run
+            if "benchmark_fingerprint" not in run:
+                run["benchmark_fingerprint"] = benchmark_fingerprint
+                run["execution_history"] = [
+                    _execution_history_entry(0, assessment["previous_settings"])
+                ]
+            if assessment["execution_changed"]:
+                run["execution_history"].append(
+                    _execution_history_entry(len(run["completed"]), current_settings)
+                )
             self._data["active_run_id"] = run["run_id"]
             run["status"] = "resuming"
             self._replace_active_run(run)
@@ -459,12 +621,18 @@ class GeneratorState:
                 "completed": [],
                 "status": "generating",
                 "config_fingerprint": fingerprint,
+                "benchmark_fingerprint": benchmark_fingerprint,
+                "execution_history": [_execution_history_entry(0, current_settings)],
                 "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             }
             self._data.setdefault("generation_runs", []).append(run)
             self._data["active_run_id"] = run["run_id"]
         self.save()
-        return dict(run, completed=list(run["completed"]))
+        return dict(
+            run,
+            completed=list(run["completed"]),
+            execution_changed=bool(resume and assessment["execution_changed"]),
+        )
 
     def set_run_status(self, status: str) -> None:
         """Persist the active run lifecycle state."""

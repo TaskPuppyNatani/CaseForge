@@ -515,6 +515,181 @@ class TestRecoverableGenerationCommits:
         assert "never persist" not in raw
         assert "password" not in raw
 
+    def test_legacy_run_can_change_execution_settings_after_proving_default(self, tmp_path):
+        state_file = tmp_path / "state.json"
+        output = OutputManager(str(tmp_path / "output"))
+        original_config = dict(_run_config(), max_tokens=4096)
+        changed_config = dict(
+            original_config,
+            max_tokens=16384,
+            reasoning_effort="high",
+            reasoning_budget_tokens=0,
+        )
+        state = GeneratorState(str(state_file))
+        case = _make_case()
+
+        with state.writer(output):
+            state.initialize("test-model")
+            original_run = state.begin_run(original_config, count=3)
+            state.commit_case(case, output)
+            state.set_run_status("stopped")
+            legacy_run = state._active_run_mutable()
+            legacy_run["config_fingerprint"] = storage_module._secret_free_fingerprint_config(
+                original_config
+            )
+            legacy_run.pop("benchmark_fingerprint")
+            legacy_run.pop("execution_history")
+            state.save()
+
+        before_inspection = state_file.read_bytes()
+        rows = GeneratorState(str(state_file)).inspect_incomplete_runs(
+            output, changed_config, "test-model"
+        )
+        assert rows[0]["run_id"] == original_run["run_id"]
+        assert rows[0]["execution_changed"] is True
+        assert rows[0]["incompatibility"] == ""
+        assert state_file.read_bytes() == before_inspection
+
+        resumed_state = GeneratorState(str(state_file))
+        with resumed_state.writer(output):
+            resumed = resumed_state.begin_run(changed_config, count=3, resume=True)
+
+        assert resumed["run_id"] == original_run["run_id"]
+        assert resumed["execution_changed"] is True
+        assert resumed["config_fingerprint"] == original_run["config_fingerprint"]
+        assert resumed["completed"] == [case.filename]
+        assert resumed["execution_history"] == [
+            {
+                "start": 0,
+                "max_tokens": 4096,
+                "reasoning_effort": None,
+                "reasoning_budget_tokens": None,
+            },
+            {
+                "start": 1,
+                "max_tokens": 16384,
+                "reasoning_effort": "high",
+                "reasoning_budget_tokens": 0,
+            },
+        ]
+        loaded_case = GeneratorState(str(state_file)).load()[0]
+        assert loaded_case.filename == case.filename
+        assert loaded_case.markdown_sha256 == hashlib.sha256(
+            case.markdown_content.encode("utf-8")
+        ).hexdigest()
+        assert (output.output_dir / case.filename).read_text(encoding="utf-8") == case.markdown_content
+
+    def test_execution_history_records_changed_settings_at_same_offset(self, tmp_path):
+        state_file = tmp_path / "state.json"
+        output = OutputManager(str(tmp_path / "output"))
+        state = GeneratorState(str(state_file))
+        initial = dict(_run_config(), max_tokens=4096)
+        first_change = dict(
+            initial,
+            max_tokens=16384,
+            reasoning_effort="none",
+            reasoning_budget_tokens=0,
+        )
+        second_change = dict(
+            initial,
+            max_tokens=8192,
+            reasoning_effort="high",
+        )
+
+        with state.writer(output):
+            state.initialize("test-model")
+            state.begin_run(initial, count=2)
+            state.set_run_status("stopped")
+            state.begin_run(first_change, count=2, resume=True)
+            state.set_run_status("stopped")
+            state.begin_run(second_change, count=2, resume=True)
+            state.set_run_status("stopped")
+            unchanged = state.begin_run(second_change, count=2, resume=True)
+
+        history = unchanged["execution_history"]
+        assert [entry["start"] for entry in history] == [0, 0, 0]
+        assert history[-1]["reasoning_budget_tokens"] is None
+        assert unchanged["execution_changed"] is False
+
+    def test_pending_case_is_finalized_before_execution_history_offset(self, tmp_path, monkeypatch):
+        state_file = tmp_path / "state.json"
+        output = OutputManager(str(tmp_path / "output"))
+        state = GeneratorState(str(state_file))
+        original = dict(_run_config(), max_tokens=4096)
+        changed = dict(original, max_tokens=16384)
+        case = _make_case()
+
+        def interrupted(*args):
+            raise OSError("interrupted after journaling")
+
+        with pytest.raises(OSError, match="interrupted"):
+            with state.writer(output):
+                state.initialize("test-model")
+                state.begin_run(original, count=2)
+                with monkeypatch.context() as fault:
+                    fault.setattr(state, "_publish_pending_case", interrupted)
+                    state.commit_case(case, output)
+
+        resumed_state = GeneratorState(str(state_file))
+        with resumed_state.writer(output):
+            resumed = resumed_state.begin_run(changed, count=2, resume=True)
+
+        assert resumed["completed"] == [case.filename]
+        assert resumed["execution_history"][-1]["start"] == 1
+        assert resumed["execution_history"][-1]["max_tokens"] == 16384
+        assert (output.output_dir / case.filename).read_text(encoding="utf-8") == case.markdown_content
+
+    def test_non_execution_mismatch_and_bad_provenance_fail_closed(self, tmp_path):
+        state_file = tmp_path / "state.json"
+        output = OutputManager(str(tmp_path / "output"))
+        state = GeneratorState(str(state_file))
+        original = dict(_run_config(), max_tokens=4096, temperature=0.2)
+        with state.writer(output):
+            state.initialize("test-model")
+            state.begin_run(original, count=2)
+            state.set_run_status("stopped")
+
+        before_inspection = state_file.read_bytes()
+        changed = dict(original, max_tokens=16384, temperature=0.7)
+        row = GeneratorState(str(state_file)).inspect_incomplete_runs(
+            output, changed, "test-model"
+        )[0]
+        assert row["execution_changed"] is False
+        assert row["incompatibility"]
+        assert state_file.read_bytes() == before_inspection
+
+        with pytest.raises(ValueError, match="different generation configuration"):
+            with GeneratorState(str(state_file)).writer(output) as loaded:
+                loaded.begin_run(changed, count=2, resume=True)
+        assert state_file.read_bytes() == before_inspection
+
+        data = json.loads(before_inspection)
+        data["generation_runs"][0]["execution_history"][0]["max_tokens"] = True
+        invalid = (json.dumps(data) + "\n").encode("utf-8")
+        state_file.write_bytes(invalid)
+        with pytest.raises(StateRecoveryError, match="invalid case or run"):
+            GeneratorState(str(state_file)).load()
+        assert state_file.read_bytes() == invalid
+
+    def test_run_provenance_mutation_requires_writer_ownership(self, tmp_path):
+        state_file = tmp_path / "state.json"
+        output = OutputManager(str(tmp_path / "output"))
+        state = GeneratorState(str(state_file))
+        with pytest.raises(RuntimeError, match="requires.*writer"):
+            state.begin_run(_run_config(), count=1)
+        assert not state_file.exists()
+
+        with state.writer(output):
+            state.initialize("test-model")
+            state.begin_run(_run_config(), count=1)
+            state.set_run_status("stopped")
+        before = state_file.read_bytes()
+        reloaded = GeneratorState(str(state_file))
+        reloaded.load()
+        with pytest.raises(RuntimeError, match="requires.*writer"):
+            reloaded.begin_run(_run_config(), count=1, resume=True)
+        assert state_file.read_bytes() == before
+
     def test_corrupt_or_ambiguous_state_is_not_reset(self, tmp_path):
         state_file = tmp_path / "state.json"
         original = b'{"version":"1.0","cases":'

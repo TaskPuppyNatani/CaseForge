@@ -2,6 +2,7 @@
 
 import sys
 import json
+import os
 from threading import Event
 from pathlib import Path
 from datetime import datetime
@@ -22,7 +23,9 @@ from PySide6.QtCore import Qt, QThread, Signal, QObject, QSize, QTimer
 from PySide6.QtGui import QFont, QIcon, QAction, QPixmap
 
 from benchmark_case_generator import __version__
-from benchmark_case_generator.client import ClientConfig, ModelClient
+from benchmark_case_generator.client import (
+    ClientConfig, InferenceSettingsError, LEGACY_MAX_TOKENS, ModelClient,
+)
 from benchmark_case_generator.diversity import DiversityTracker
 from benchmark_case_generator.storage import GeneratorState, OutputManager, StateRecoveryError, WriterLockError
 from benchmark_case_generator.lifecycle import GenerationControl, GenerationCancelled
@@ -91,6 +94,8 @@ class ResumeDiscovery(QThread):
             self.error = str(error)
             if config.api_key:
                 self.error = self.error.replace(config.api_key, "[redacted]")
+        except InferenceSettingsError as error:
+            self.error = str(error)
         except ValueError:
             self.error = "Check the endpoint and generation settings, then refresh saved batches."
         except (OSError, RuntimeError):
@@ -241,6 +246,8 @@ class ConnectionTester(QThread):
                 self.failure.emit("Endpoint unreachable or not responding")
         except GenerationCancelled:
             return
+        except InferenceSettingsError as error:
+            self.failure.emit(str(error))
         except Exception:
             self.failure.emit("Connection test failed")
 
@@ -377,6 +384,10 @@ class CaseForgeWindow(QMainWindow):
                 "base_url": "http://localhost:1234/v1",
                 "model": "qwen",
                 "api_key_env": "",
+                "provider_profile": "openai-compatible",
+                "reasoning_effort": None,
+                "reasoning_budget_tokens": None,
+                "max_tokens": LEGACY_MAX_TOKENS,
                 "output_dir": str(default_output_dir()),
                 "state_file": str(default_state_file()),
                 "count": 10,
@@ -414,7 +425,9 @@ class CaseForgeWindow(QMainWindow):
         main_layout = QHBoxLayout(central_widget)
         
         # Left panel - Configuration
-        left_panel = self._create_left_panel()
+        left_panel = QScrollArea()
+        left_panel.setWidgetResizable(True)
+        left_panel.setWidget(self._create_left_panel())
         main_layout.addWidget(left_panel, stretch=1)
         
         # Right panel - Results
@@ -544,6 +557,50 @@ class CaseForgeWindow(QMainWindow):
         self.connection_status = QLabel("Not tested")
         self.connection_status.setStyleSheet("color: gray;")
         layout.addRow("Status:", self.connection_status)
+
+        self.provider_profile_combo = QComboBox()
+        self.provider_profile_combo.addItem("Generic OpenAI-compatible", "openai-compatible")
+        self.provider_profile_combo.addItem("Strata (reasoning-capable model)", "strata")
+        index = self.provider_profile_combo.findData(self._settings["provider_profile"])
+        self.provider_profile_combo.setCurrentIndex(max(index, 0))
+        self.provider_profile_combo.setToolTip(
+            "Select Strata only for a Strata endpoint and a model that supports these reasoning controls."
+        )
+        layout.addRow("Request Profile:", self.provider_profile_combo)
+
+        self.reasoning_effort_combo = QComboBox()
+        for label, value in (
+            ("Provider Default", None), ("Off", "none"), ("Low", "low"),
+            ("Medium", "medium"), ("High", "high"), ("XHigh", "xhigh"),
+        ):
+            self.reasoning_effort_combo.addItem(label, value)
+        index = self.reasoning_effort_combo.findData(self._settings["reasoning_effort"])
+        self.reasoning_effort_combo.setCurrentIndex(max(index, 0))
+        self.reasoning_effort_combo.setToolTip(
+            "Strata reasoning effort for compatible models. Provider Default omits the override. "
+            "On Qwen, Strata treats High and XHigh alike."
+        )
+        layout.addRow("Reasoning Effort:", self.reasoning_effort_combo)
+
+        def budget_field(setting, tooltip):
+            value = self._settings[setting]
+            field = QLineEdit("" if value is None else str(value))
+            field.setPlaceholderText("Provider Default")
+            field.setToolTip(tooltip)
+            return field
+
+        self.thinking_budget_input = budget_field(
+            "reasoning_budget_tokens",
+            "Strata token budget for internal reasoning. Blank uses the provider default. "
+            "Zero removes the thinking cap. Use reasoning effort Off to turn thinking off.",
+        )
+        layout.addRow("Thinking Budget:", self.thinking_budget_input)
+        self.max_output_tokens_input = budget_field(
+            "max_tokens",
+            "Total output per software case request. On Strata it includes reasoning and answer tokens. "
+            "Blank uses Strata's default. Context capacity is the model's separate limit on the prompt and output.",
+        )
+        layout.addRow("Maximum Output Tokens:", self.max_output_tokens_input)
         
         return group
     
@@ -704,7 +761,7 @@ class CaseForgeWindow(QMainWindow):
         pack_id = self.builtin_pack_combo.currentData()
         try:
             pack = get_builtin_evaluation_pack(pack_id)
-            config = self._get_client_config()
+            config = self._get_client_config(include_inference_settings=False)
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "Pack Generation Failed", str(error))
             return
@@ -918,15 +975,33 @@ class CaseForgeWindow(QMainWindow):
         """Setup the status bar."""
         self.statusBar().showMessage("Ready")
     
-    def _get_client_config(self) -> ClientConfig:
+    def _get_client_config(self, *, include_inference_settings=True) -> ClientConfig:
         """Get current client configuration."""
-        api_key = self.api_key_input.text().strip() or None
-        api_key_env = self.api_key_env_input.text().strip() or None
+        def token_value(field, label):
+            value = field.text().strip()
+            if not value:
+                return None
+            try:
+                if not value.isascii() or not value.isdecimal():
+                    raise ValueError
+                return int(value)
+            except ValueError:
+                raise InferenceSettingsError(f"{label} must be a whole number or blank for Provider Default.") from None
+
+        inference_settings = {}
+        if include_inference_settings:
+            inference_settings = dict(
+                provider_profile=self.provider_profile_combo.currentData(),
+                reasoning_effort=self.reasoning_effort_combo.currentData(),
+                reasoning_budget_tokens=token_value(self.thinking_budget_input, "Thinking budget"),
+                max_tokens=token_value(self.max_output_tokens_input, "Maximum output tokens"),
+            )
         return ClientConfig(
             base_url=self.base_url_input.text().strip(),
             model=self.model_input.text().strip(),
-            api_key=api_key,
-            api_key_env=api_key_env,
+            api_key=self.api_key_input.text().strip() or None,
+            api_key_env=self.api_key_env_input.text().strip() or None,
+            **inference_settings,
         )
     
     def _get_conclusion_distribution(self) -> dict[ExpectedConclusion, float]:
@@ -960,7 +1035,11 @@ class CaseForgeWindow(QMainWindow):
         """Test the model connection."""
         if self._tester is not None or self._closing:
             return
-        config = self._get_client_config()
+        try:
+            config = self._get_client_config()
+        except InferenceSettingsError as error:
+            QMessageBox.warning(self, "Inference Settings", str(error))
+            return
         self.connection_status.setText("Testing...")
         self.connection_status.setStyleSheet("color: blue;")
         
@@ -1061,6 +1140,10 @@ class CaseForgeWindow(QMainWindow):
     def _watch_resume_settings(self):
         for field in (self.base_url_input, self.model_input, self.output_dir_input):
             field.textChanged.connect(self._schedule_resume_refresh)
+        for field in (self.thinking_budget_input, self.max_output_tokens_input):
+            field.textChanged.connect(self._schedule_resume_refresh)
+        self.provider_profile_combo.currentIndexChanged.connect(self._schedule_resume_refresh)
+        self.reasoning_effort_combo.currentIndexChanged.connect(self._schedule_resume_refresh)
         self.language_list.itemSelectionChanged.connect(self._schedule_resume_refresh)
         for box in (self.diff_easy_cb, self.diff_medium_cb, self.diff_hard_cb):
             box.toggled.connect(self._schedule_resume_refresh)
@@ -1084,10 +1167,11 @@ class CaseForgeWindow(QMainWindow):
         self.resume_btn.setEnabled(False)
         try:
             options = self._generation_options()
-        except ValueError:
+        except ValueError as error:
             self._resume_runs.clear()
             self.resume_combo.clear()
-            self.resume_status.setText("Correct the generation settings to check compatibility.")
+            self.resume_status.setText(str(error) if isinstance(error, InferenceSettingsError)
+                                       else "Correct the generation settings to check compatibility.")
             return
         self.resume_status.setText("Checking saved batches…")
         scan = ResumeDiscovery(options)
@@ -1154,9 +1238,12 @@ class CaseForgeWindow(QMainWindow):
             details.append(f'Model {run["model"]}')
         if run["pending"]:
             details.append("A journaled case will be recovered before generation continues.")
-        details.append(run["incompatibility"] or "Compatible with current settings.")
+        if run.get("execution_changed") and not run["incompatibility"]:
+            details.append("Resume sends the new execution settings only for remaining cases.")
+        else:
+            details.append(run["incompatibility"] or "Compatible with current settings.")
         message = "\n".join(details)
-        key = self._get_client_config().api_key
+        key = self.api_key_input.text().strip() or os.environ.get(self.api_key_env_input.text().strip())
         self.resume_status.setText(message.replace(key, "[redacted]") if key else message)
 
     def _resume_generation(self):
@@ -1188,6 +1275,11 @@ class CaseForgeWindow(QMainWindow):
         self._settings["base_url"] = self.base_url_input.text().strip()
         self._settings["model"] = self.model_input.text().strip()
         self._settings["api_key_env"] = self.api_key_env_input.text().strip()
+        config = options["client_config"]
+        self._settings.update(
+            provider_profile=config.provider_profile, reasoning_effort=config.reasoning_effort,
+            reasoning_budget_tokens=config.reasoning_budget_tokens, max_tokens=config.max_tokens,
+        )
         self._settings["output_dir"] = options["output_dir"]
         self.output_dir_input.setText(self._settings["output_dir"])
         self._settings["state_file"] = options["state_file"]

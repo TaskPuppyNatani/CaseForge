@@ -12,6 +12,22 @@ import requests
 from .lifecycle import GenerationCancelled
 
 
+LEGACY_MAX_TOKENS = 4096
+REASONING_EFFORTS = ("none", "low", "medium", "high", "xhigh")
+
+
+class InferenceSettingsError(ValueError):
+    """Invalid or rejected execution settings that should not be retried."""
+
+
+class ProviderHTTPError(requests.HTTPError):
+    """HTTP status from the cancellable request process."""
+
+    def __init__(self, status_code):
+        self.status_code = status_code
+        super().__init__(f"Provider returned HTTP {status_code}")
+
+
 def _post(session, url, payload, timeout):
     response = session.post(url, json=payload, timeout=timeout)
     response.raise_for_status()
@@ -96,7 +112,7 @@ def _interruptible_post(url, headers, payload, timeout, cancelled):
                 if status == "timeout":
                     raise requests.Timeout("Provider request timed out")
                 if status == "http":
-                    raise requests.HTTPError(f"Provider returned HTTP {result}")
+                    raise ProviderHTTPError(result)
                 if status == "invalid":
                     raise ValueError("Invalid provider request or JSON response")
                 raise requests.ConnectionError("Provider request failed")
@@ -119,11 +135,38 @@ class ClientConfig:
     api_key_env: Optional[str] = None
     timeout: int = 120
     temperature: float = 0.7
-    max_tokens: int = 4096
+    max_tokens: Optional[int] = LEGACY_MAX_TOKENS
+    provider_profile: str = "openai-compatible"
+    reasoning_effort: Optional[str] = None
+    reasoning_budget_tokens: Optional[int] = None
 
     def __post_init__(self):
+        self.validate_execution_settings()
         if self.api_key is None and self.api_key_env:
             self.api_key = os.environ.get(self.api_key_env)
+
+    def validate_execution_settings(self):
+        if self.provider_profile not in ("openai-compatible", "strata"):
+            raise InferenceSettingsError("Select a supported provider request profile.")
+        if self.max_tokens is not None and (type(self.max_tokens) is not int or self.max_tokens < 1):
+            raise InferenceSettingsError("Maximum output tokens must be a positive whole number.")
+        if self.reasoning_effort is not None and self.reasoning_effort not in REASONING_EFFORTS:
+            raise InferenceSettingsError("Select a supported reasoning effort.")
+        budget = self.reasoning_budget_tokens
+        if budget is not None and (type(budget) is not int or budget < 0):
+            raise InferenceSettingsError("Thinking budget must be a nonnegative whole number.")
+        if self.provider_profile != "strata" and (
+            self.max_tokens is None or self.reasoning_effort is not None or budget is not None
+        ):
+            raise InferenceSettingsError(
+                "Reasoning overrides and provider-default output require the Strata profile. "
+                "For a generic endpoint, use provider-default reasoning and an explicit output limit."
+            )
+        if budget:
+            if self.reasoning_effort == "none":
+                raise InferenceSettingsError("Use Provider Default for the thinking budget when reasoning is Off.")
+            if self.max_tokens is not None and budget >= self.max_tokens:
+                raise InferenceSettingsError("Set the thinking budget below the output limit to leave room for the answer.")
 
 
 class ModelClient:
@@ -146,8 +189,10 @@ class ModelClient:
         response_format: Optional[dict[str, str]] = None,
         *,
         cancel_requested: Optional[Callable[[], bool]] = None,
+        _health_probe: bool = False,
     ) -> dict[str, Any]:
         """Call the chat completions endpoint."""
+        self.config.validate_execution_settings()
         url = f"{self.base_url}/chat/completions"
         
         payload = {
@@ -156,19 +201,35 @@ class ModelClient:
             "temperature": (
                 self.config.temperature if temperature is None else temperature
             ),
-            "max_tokens": (
-                self.config.max_tokens if max_tokens is None else max_tokens
-            ),
         }
+        limit = self.config.max_tokens if max_tokens is None else max_tokens
+        if limit is not None:
+            payload["max_tokens"] = limit
+        if self.config.reasoning_effort is not None:
+            payload["reasoning_effort"] = self.config.reasoning_effort
+        budget = None if _health_probe else self.config.reasoning_budget_tokens
+        if budget is not None:
+            if budget and limit is not None and budget >= limit:
+                raise InferenceSettingsError("Set the thinking budget below this request's output limit.")
+            payload["reasoning_budget_tokens"] = budget
         
         if response_format:
             payload["response_format"] = response_format
         
         cancelled = cancel_requested or self.cancel_requested
-        if cancelled is None:
-            return _post(self.session, url, payload, self.config.timeout)
-        return _interruptible_post(url, dict(self.session.headers), payload,
-                                   self.config.timeout, cancelled)
+        try:
+            if cancelled is None:
+                return _post(self.session, url, payload, self.config.timeout)
+            return _interruptible_post(url, dict(self.session.headers), payload,
+                                       self.config.timeout, cancelled)
+        except requests.HTTPError as error:
+            status = error.response.status_code if error.response is not None else getattr(error, "status_code", None)
+            if status in (400, 422):
+                raise InferenceSettingsError(
+                    f"Provider rejected the request (HTTP {status}). Check the selected model, "
+                    "request profile, and inference limits. Try Provider Default for unsupported overrides."
+                ) from None
+            raise
 
     def extract_content(self, response: dict[str, Any]) -> str:
         """Extract the assistant's message content from a response."""
@@ -188,9 +249,10 @@ class ModelClient:
             response = self.chat_completion(
                 messages=[{"role": "user", "content": "Hello"}],
                 max_tokens=5,
+                _health_probe=True,
             )
             return bool(response.get("choices"))
-        except (GenerationCancelled, TransportCleanupError):
+        except (GenerationCancelled, TransportCleanupError, InferenceSettingsError):
             raise
         except Exception:
             return False
