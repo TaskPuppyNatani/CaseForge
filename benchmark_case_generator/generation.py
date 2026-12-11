@@ -1,15 +1,23 @@
 """Two-stage benchmark case generation."""
 
+import hashlib
 import json
 import math
 import re
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Optional
+from urllib.parse import urlsplit, urlunsplit
 
 from .models import CasePlan, GeneratedCase, ExpectedConclusion, Difficulty
 from .client import ModelClient
 from .diversity import DiversityTracker, extract_code_from_markdown
+from .lifecycle import (
+    GenerationCancelled,
+    GenerationCommitError,
+    GenerationControl,
+    GenerationFailed,
+)
 from .storage import OutputManager, GeneratorState
 
 
@@ -137,6 +145,8 @@ class CaseGenerator:
         max_retries: int = 5,
         languages: Optional[list[str]] = None,
         difficulty: Optional[Difficulty] = None,
+        difficulties: Optional[list[Difficulty]] = None,
+        control: Optional[GenerationControl] = None,
     ):
         self.client = client
         self.tracker = diversity_tracker
@@ -150,34 +160,250 @@ class CaseGenerator:
         self.max_retries = max_retries
         self.languages = languages or LANGUAGES
         self.difficulty = difficulty
+        self.difficulties = list(difficulties) if difficulties else None
+        self.control = control or GenerationControl()
+        self._selected_difficulty: Optional[Difficulty] = None
 
-    def generate_cases(self, count: int, dry_run: bool = False) -> list[GeneratedCase]:
-        """Generate the requested number of cases."""
-        generated = []
-        
-        for i in range(count):
-            case_num = self.tracker.case_count + i + 1
-            print(f"\nGenerating case {case_num}...")
-            
-            case = self._generate_single_case(dry_run)
-            if case:
+    def generate_cases(
+        self,
+        count: int,
+        dry_run: bool = False,
+        *,
+        run_config: Optional[dict] = None,
+        resume: bool = False,
+        resume_run_id: Optional[str] = None,
+        on_case=None,
+        on_progress=None,
+        before_generation=None,
+    ) -> list[GeneratedCase]:
+        """Generate cases, durably committing each accepted non-dry-run case.
+
+        A new run requests ``count`` additional cases. A resumed run targets the
+        original run's requested total and generates only its missing slots.
+        Dry runs preserve their historical non-persistent, partial-result
+        behavior.
+        """
+
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise ValueError("case count must be a non-negative integer")
+        if dry_run:
+            generated: list[GeneratedCase] = []
+            for index in range(count):
+                self.control.check()
+                self._selected_difficulty = self._select_case_difficulty()
+                case = self._generate_single_case(dry_run=True)
+                if case is None:
+                    continue
                 generated.append(case)
                 self.tracker.add_case(case)
-                if not dry_run:
-                    self.state.add_case(case)
-                    self.state.save()
-            else:
-                print(f"  Failed to generate case {case_num} after {self.max_retries} retries")
-        
-        return generated
+            return generated
+        if count < 1:
+            raise ValueError("case count must be a positive integer")
 
-    def _generate_single_case(self, dry_run: bool = False) -> Optional[GeneratedCase]:
+        generated = []
+        with self.state.writer(self.output):
+            existing_cases = self.state.load()
+            if self.state.model_identifier is None:
+                self.state.initialize(self.client.config.model)
+            else:
+                self.state.ensure_model_compatible(self.client.config.model)
+            self._reconcile_tracker(existing_cases)
+
+            effective_config = self._effective_run_config(run_config)
+            run = self.state.begin_run(effective_config, count, resume=resume, run_id=resume_run_id)
+            completed = run.get("completed", [])
+            if not isinstance(completed, list) or len(completed) > count:
+                raise ValueError("Generation run contains invalid completed-case metadata")
+            if run.get("status") == "completed":
+                return []
+            committed = len(completed)
+
+            try:
+                self.state.set_run_status("resuming" if resume else "generating")
+                if before_generation is not None:
+                    before_generation()
+                if on_progress:
+                    on_progress(
+                        committed,
+                        count,
+                        "Resuming generation" if resume else "Generating cases",
+                    )
+
+                while committed < count:
+                    self.control.check()
+                    slot = committed + 1
+                    self._selected_difficulty = self._select_case_difficulty()
+                    if on_progress:
+                        on_progress(committed, count, f"Generating case {slot} of {count}")
+
+                    candidate = self._generate_single_case(
+                        dry_run=False,
+                        on_progress=(
+                            lambda status, done=committed: on_progress(done, count, status)
+                        ) if on_progress else None,
+                    )
+                    if candidate is None:
+                        self.state.set_run_status("failed")
+                        raise GenerationFailed(
+                            f"Unable to generate case {slot} after the configured retry limit"
+                        )
+
+                    # This admission is the cancellation/commit linearization
+                    # point. Once admitted, storage must finish or recover the
+                    # transaction even if Stop is requested during publication.
+                    self.control.begin_commit()
+                    try:
+                        self.state.commit_case(candidate, self.output)
+                    except Exception as error:
+                        raise GenerationCommitError(
+                            "Could not safely commit the generated case; recovery is required before continuing"
+                        ) from error
+
+                    self.tracker.add_case(candidate)
+                    generated.append(candidate)
+                    committed += 1
+                    if on_case:
+                        on_case(candidate)
+                    if on_progress:
+                        on_progress(committed, count, f"Committed case {committed} of {count}")
+
+                self.state.set_run_status("completed")
+                return generated
+            except GenerationCancelled:
+                self.state.set_run_status("stopped")
+                raise
+            except GenerationFailed:
+                raise
+            except GenerationCommitError:
+                # Leave the journal and run record untouched. The next writer
+                # must recover or fail closed before changing run status.
+                raise
+            except Exception:
+                self.state.set_run_status("failed")
+                raise
+
+    def _effective_run_config(self, supplied: Optional[dict]) -> dict:
+        """Build non-secret, request-relevant compatibility metadata."""
+
+        config = self._scrub_run_config(supplied or {})
+        distribution = {
+            conclusion.value: float(weight)
+            for conclusion, weight in sorted(
+                self.distribution.items(), key=lambda item: item[0].value
+            )
+        }
+        difficulties = self._effective_difficulties()
+        config.update(
+            {
+                "provider": "openai-compatible-chat-completions",
+                "base_url": self._safe_endpoint(self.client.config.base_url),
+                "model": self.client.config.model,
+                "temperature": self.client.config.temperature,
+                "max_tokens": self.client.config.max_tokens,
+                "max_retries": self.max_retries,
+                "languages": list(self.languages),
+                "difficulties": [difficulty.value for difficulty in difficulties],
+                "conclusion_distribution": distribution,
+                "output_dir": str(self.output.output_dir.expanduser().resolve()),
+            }
+        )
+        return config
+
+    @classmethod
+    def _scrub_run_config(cls, value):
+        """Drop credential-like fields from nested run metadata."""
+
+        secret_markers = ("api_key", "apikey", "secret", "password", "credential", "authorization", "token")
+        if isinstance(value, Mapping):
+            result = {}
+            for key, item in value.items():
+                key_text = str(key)
+                if any(marker in key_text.casefold() for marker in secret_markers):
+                    continue
+                if key_text.casefold() in {"base_url", "endpoint", "api_endpoint"} and isinstance(item, str):
+                    result[key_text] = cls._safe_endpoint(item)
+                else:
+                    result[key_text] = cls._scrub_run_config(item)
+            return result
+        if isinstance(value, (list, tuple)):
+            return [cls._scrub_run_config(item) for item in value]
+        return value
+
+    @staticmethod
+    def _safe_endpoint(endpoint: str) -> str:
+        """Return an endpoint safe for persistence or reject ambiguous URLs."""
+
+        try:
+            parsed = urlsplit(endpoint)
+            if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+                raise ValueError(
+                    "Endpoint URLs with user-info, query, or fragment components cannot be stored in run metadata"
+                )
+            return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+        except (TypeError, ValueError):
+            raise ValueError(
+                "Endpoint URL contains components that cannot be persisted safely"
+            ) from None
+
+    def _effective_difficulties(self) -> list[Difficulty]:
+        if self.difficulty is not None:
+            return [self.difficulty]
+        return self.difficulties or [Difficulty.EASY, Difficulty.MEDIUM, Difficulty.HARD]
+
+    def _select_case_difficulty(self) -> Difficulty:
+        if self.difficulty is not None:
+            return self.difficulty
+        import random
+
+        return random.choice(self._effective_difficulties())
+
+    def _reconcile_tracker(self, existing_cases: list[GeneratedCase]) -> None:
+        """Merge persisted cases into the tracker without duplicating history."""
+
+        tracked = getattr(self.tracker, "_cases", None)
+        if tracked is None:
+            if self.tracker.case_count:
+                raise ValueError("Cannot verify the supplied diversity history against persisted cases")
+            self.tracker.load_cases(existing_cases)
+            return
+
+        tracked_by_filename = {}
+        for tracked_case in tracked:
+            if tracked_case.filename in tracked_by_filename:
+                raise ValueError("Diversity history contains duplicate case identities")
+            tracked_by_filename[tracked_case.filename] = tracked_case
+
+        missing = []
+        persisted_names = set()
+        for case in existing_cases:
+            if case.filename in persisted_names:
+                raise ValueError("Private state contains duplicate case identities")
+            persisted_names.add(case.filename)
+            tracked_case = tracked_by_filename.get(case.filename)
+            if tracked_case is None:
+                missing.append(case)
+            elif tracked_case.to_dict() != case.to_dict():
+                raise ValueError("Diversity history conflicts with persisted case data")
+        self.tracker.load_cases(missing)
+
+    def _generate_single_case(
+        self,
+        dry_run: bool = False,
+        *,
+        on_progress=None,
+        committed: int = 0,
+        total: int = 0,
+    ) -> Optional[GeneratedCase]:
         """Generate a single case through two stages."""
         
         # Select parameters for this case
         conclusion = _select_conclusion(self.distribution)
         language = __import__("random").choice(self.languages)
-        difficulty = self.difficulty or __import__("random").choice([Difficulty.EASY, Difficulty.MEDIUM, Difficulty.HARD])
+        difficulty = (
+            self._selected_difficulty
+            or self.difficulty
+            or __import__("random").choice(self._effective_difficulties())
+        )
         
         plan = None
 
@@ -187,17 +413,26 @@ class CaseGenerator:
         # same path as the initial response.
         plan_attempts = 0
         while plan_attempts < self.max_retries:
+            self.control.check()
             plan_attempts += 1
             try:
                 plan_response = self._request_case_plan(conclusion, language, difficulty)
-            except Exception as error:
-                print(f"  Plan generation error (attempt {plan_attempts}): {error}")
+                self.control.check()
+            except GenerationCancelled:
+                raise
+            except Exception:
+                print(f"  Plan generation error (attempt {plan_attempts})")
+                if on_progress:
+                    on_progress("Retrying plan generation")
                 continue
 
             try:
+                self.control.check()
                 plan = self._parse_case_plan(plan_response)
                 if plan is None:
                     print(f"  Plan parse failed (attempt {plan_attempts})")
+                    if on_progress:
+                        on_progress("Retrying plan generation")
                     continue
 
                 is_valid, reason = self._validate_plan_target_and_diversity(
@@ -208,7 +443,9 @@ class CaseGenerator:
                 )
             except (AttributeError, TypeError, ValueError) as error:
                 plan = None
-                print(f"  Plan validation error (attempt {plan_attempts}): {error}")
+                print(f"  Plan validation error (attempt {plan_attempts})")
+                if on_progress:
+                    on_progress("Retrying plan generation")
                 continue
 
             if is_valid:
@@ -231,15 +468,23 @@ class CaseGenerator:
                     language,
                     difficulty,
                 )
-            except Exception as error:
-                print(f"  Plan recovery error (attempt {plan_attempts}): {error}")
+                self.control.check()
+            except GenerationCancelled:
+                raise
+            except Exception:
+                print(f"  Plan recovery error (attempt {plan_attempts})")
+                if on_progress:
+                    on_progress("Retrying plan generation")
                 plan = None
                 continue
 
             try:
+                self.control.check()
                 revised_plan = self._parse_case_plan(revised_response)
                 if revised_plan is None:
                     print(f"  Revised plan parse failed (attempt {plan_attempts})")
+                    if on_progress:
+                        on_progress("Retrying plan generation")
                     plan = None
                     continue
 
@@ -252,7 +497,9 @@ class CaseGenerator:
             except (AttributeError, TypeError, ValueError) as error:
                 revised_plan = None
                 plan = None
-                print(f"  Revised plan validation error (attempt {plan_attempts}): {error}")
+                print(f"  Revised plan validation error (attempt {plan_attempts})")
+                if on_progress:
+                    on_progress("Retrying plan generation")
                 continue
 
             if is_valid:
@@ -262,18 +509,24 @@ class CaseGenerator:
 
             print(f"  Revised plan rejected: {revised_reason}")
             plan = None
+            if on_progress:
+                on_progress("Retrying plan generation")
 
         if plan is None:
             return None
         
         # STAGE 2: Generate full benchmark case
         for attempt in range(self.max_retries):
+            self.control.check()
             try:
                 markdown = self._request_full_case(plan)
+                self.control.check()
                 
                 # Validate markdown structure
                 if not self._validate_markdown(markdown):
                     print(f"  Markdown validation failed (attempt {attempt + 1})")
+                    if on_progress:
+                        on_progress("Retrying case generation")
                     continue
                 
                 # Extract code for similarity check
@@ -283,6 +536,8 @@ class CaseGenerator:
                 is_valid, reason = self.tracker.validate_plan(plan, code_sample)
                 if not is_valid:
                     print(f"  Code diversity check failed: {reason}")
+                    if on_progress:
+                        on_progress("Retrying case generation")
                     continue
                 
                 # Create the case
@@ -293,7 +548,7 @@ class CaseGenerator:
                     sha256 = ""
                 else:
                     filename = self.output.get_next_filename(plan.title)
-                    sha256 = self.output.write_case(filename, markdown)
+                    sha256 = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
                 
                 ground_truth = self._extract_ground_truth(plan, markdown)
                 evidence = self._describe_evidence(plan, markdown)
@@ -309,11 +564,16 @@ class CaseGenerator:
                     model_identifier=self.state.model_identifier or self.client.config.model,
                 )
                 
+                self.control.check()
                 print(f"  Generated: {filename}")
                 return case
-                
-            except Exception as e:
-                print(f"  Full case error (attempt {attempt + 1}): {e}")
+
+            except GenerationCancelled:
+                raise
+            except Exception:
+                print(f"  Full case error (attempt {attempt + 1})")
+                if on_progress:
+                    on_progress("Retrying case generation")
                 continue
         
         return None
@@ -343,6 +603,25 @@ class CaseGenerator:
         if mismatches:
             return False, "; ".join(mismatches)
         return self.tracker.validate_plan(plan)
+
+    def _request_completion(self, messages: list[dict[str, str]], temperature: float) -> str:
+        """Admit and execute one provider request with cancellation checks."""
+
+        self.control.admit_request()
+        try:
+            response = self.client.chat_completion(
+                messages=messages,
+                temperature=temperature,
+            )
+        except Exception:
+            # If Stop arrived during the synchronous call, cancellation takes
+            # precedence over treating the transport failure as a retry.
+            self.control.check()
+            raise
+        self.control.check()
+        content = self.client.extract_content(response)
+        self.control.check()
+        return content
 
     def _request_case_plan(
         self,
@@ -395,15 +674,13 @@ Output ONLY valid JSON with these fields:
 
 Ensure the primary_concept is SUBSTANTIALLY DIFFERENT from all existing concepts listed above."""
 
-        response = self.client.chat_completion(
+        return self._request_completion(
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             temperature=0.8,
         )
-        
-        return self.client.extract_content(response)
 
     def _request_different_plan(
         self,
@@ -430,15 +707,13 @@ Choose a different technical domain and failure mechanism.
 
 Output ONLY valid JSON with the same structure as before."""
 
-        response = self.client.chat_completion(
+        return self._request_completion(
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             temperature=0.9,
         )
-        
-        return self.client.extract_content(response)
 
     def _parse_case_plan(self, content: str) -> Optional[CasePlan]:
         """Parse JSON response into CasePlan."""
@@ -499,15 +774,13 @@ The code should test: {plan.case_summary}
 
 Output the complete markdown content only."""
 
-        response = self.client.chat_completion(
+        return self._request_completion(
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             temperature=0.7,
         )
-        
-        return self.client.extract_content(response)
 
     def _validate_markdown(self, markdown: str) -> bool:
         """Validate that markdown has required structure."""

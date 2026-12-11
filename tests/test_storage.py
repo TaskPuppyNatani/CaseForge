@@ -4,10 +4,51 @@ import pytest
 import json
 import hashlib
 import tempfile
+import subprocess
+import sys
 from pathlib import Path
 
 from benchmark_case_generator.storage import GeneratorState, OutputManager
 from benchmark_case_generator.models import CasePlan, GeneratedCase, ExpectedConclusion, Difficulty
+from benchmark_case_generator import storage as storage_module
+from benchmark_case_generator.storage import StateRecoveryError, WriterLockError
+
+
+def _make_case(filename="001_commit_case.md", markdown=None):
+    markdown = markdown or "# Commit case\n\n```python\nprint('validated')\n```\n"
+    plan = CasePlan(
+        title="Commit case",
+        language="Python",
+        technical_domain="storage",
+        primary_concept="journaled case commit",
+        failure_mechanism="interrupted publication",
+        expected_conclusion=ExpectedConclusion.BUG,
+        difficulty=Difficulty.MEDIUM,
+        code_shape="function",
+        semantic_signature="journaled-commit-signature",
+        case_summary="tests the case commit boundary",
+    )
+    return GeneratedCase(
+        filename=filename,
+        markdown_content=markdown,
+        markdown_sha256="",
+        plan=plan,
+        ground_truth_explanation="private expected result",
+        evidence_description="private evidence",
+        timestamp="2026-12-11T00:00:00Z",
+        model_identifier="test-model",
+    )
+
+
+def _run_config():
+    return {
+        "base_url": "http://localhost:1234/v1",
+        "model": "test-model",
+        "languages": ["Python"],
+        "difficulty": "medium",
+        "max_retries": 3,
+        "conclusion_distribution": {"BUG": 1.0},
+    }
 
 
 class TestGeneratorState:
@@ -223,3 +264,266 @@ class TestOutputManager:
             # Should only contain alphanumeric, dash, underscore
             stem = filename.replace(".md", "").replace("001_", "")
             assert all(c.isalnum() or c == '_' for c in stem)
+
+
+class TestRecoverableGenerationCommits:
+    def test_direct_output_write_rejects_concurrent_generation_writer(self, tmp_path):
+        state = GeneratorState(str(tmp_path / "state.json"))
+        output = OutputManager(str(tmp_path / "output"))
+        with state.writer(output):
+            with pytest.raises(WriterLockError):
+                OutputManager(str(output.output_dir)).write_case("001_test.md", "test")
+        assert not (output.output_dir / "001_test.md").exists()
+
+    def test_invalid_completed_case_reference_is_rejected(self, tmp_path):
+        state = GeneratorState(str(tmp_path / "state.json"))
+        output = OutputManager(str(tmp_path / "output"))
+        with state.writer(output):
+            state.initialize("test-model")
+            state.begin_run(_run_config(), count=1)
+        data = json.loads(state.state_file.read_text(encoding="utf-8"))
+        data["generation_runs"][0]["completed"] = ["missing.md"]
+        state.state_file.write_text(json.dumps(data), encoding="utf-8")
+        with pytest.raises(StateRecoveryError, match="invalid case or run"):
+            GeneratorState(str(state.state_file)).load()
+
+    def test_commit_records_run_and_publishes_without_overwrite(self, tmp_path):
+        state_file = tmp_path / "private" / "state.json"
+        output = OutputManager(str(tmp_path / "output"))
+        state = GeneratorState(str(state_file))
+        case = _make_case()
+
+        with state.writer(output):
+            state.initialize("test-model")
+            run = state.begin_run(_run_config(), count=1)
+            assert run["total"] == 1
+            assert run["completed"] == []
+            assert "config" not in run
+            state.commit_case(case, output)
+            state.set_run_status("completed")
+
+        restored = GeneratorState(str(state_file))
+        loaded = restored.load()
+        assert len(loaded) == 1
+        assert loaded[0].filename == case.filename
+        assert loaded[0].markdown_sha256 == hashlib.sha256(
+            case.markdown_content.encode("utf-8")
+        ).hexdigest()
+        assert (output.output_dir / case.filename).read_text(encoding="utf-8") == case.markdown_content
+        run_record = restored.active_run
+        assert run_record["completed"] == [case.filename]
+        assert run_record["status"] == "completed"
+        assert "test-model" not in json.dumps(run_record)
+
+        with state.writer(output):
+            with pytest.raises(ValueError, match="already committed"):
+                state.commit_case(case, output)
+        assert len(GeneratorState(str(state_file)).load()) == 1
+
+    def test_recovery_finishes_commit_after_output_publish_before_state_finalize(
+        self, tmp_path, monkeypatch
+    ):
+        state_file = tmp_path / "state.json"
+        output = OutputManager(str(tmp_path / "output"))
+        state = GeneratorState(str(state_file))
+        case = _make_case()
+        original_finalize = state._finalize_pending_case
+
+        def fail_finalize(_pending):
+            raise OSError("simulated crash boundary")
+
+        monkeypatch.setattr(state, "_finalize_pending_case", fail_finalize)
+        with state.writer(output):
+            state.initialize("test-model")
+            state.begin_run(_run_config(), count=2)
+            with pytest.raises(OSError, match="crash boundary"):
+                state.commit_case(case, output)
+        assert (output.output_dir / case.filename).read_text(encoding="utf-8") == case.markdown_content
+        assert GeneratorState(str(state_file)).case_count == 0
+
+        monkeypatch.setattr(state, "_finalize_pending_case", original_finalize)
+        with state.writer(output):
+            assert state.case_count == 1
+            assert state.active_run["completed"] == [case.filename]
+            assert state.active_run["status"] == "stopped"
+        assert len(GeneratorState(str(state_file)).load()) == 1
+
+    def test_recovery_rejects_matching_bytes_without_staged_inode_ownership(
+        self, tmp_path, monkeypatch
+    ):
+        state_file = tmp_path / "state.json"
+        output = OutputManager(str(tmp_path / "output"))
+        state = GeneratorState(str(state_file))
+        case = _make_case()
+
+        def fail_before_publish(_pending, _output):
+            raise OSError("simulated stop after journal")
+
+        monkeypatch.setattr(state, "_publish_pending_case", fail_before_publish)
+        with state.writer(output):
+            state.initialize("test-model")
+            state.begin_run(_run_config(), count=1)
+            with pytest.raises(OSError, match="after journal"):
+                state.commit_case(case, output)
+
+        # Same bytes do not establish that the user's file belongs to this tx.
+        target = output.output_dir / case.filename
+        target.write_text(case.markdown_content, encoding="utf-8")
+        monkeypatch.undo()
+        with pytest.raises(StateRecoveryError, match="without proof"):
+            with state.writer(output):
+                pass
+        assert target.read_text(encoding="utf-8") == case.markdown_content
+        assert GeneratorState(str(state_file)).case_count == 0
+
+    def test_pending_recovery_rejects_a_different_output_directory(self, tmp_path, monkeypatch):
+        state = GeneratorState(str(tmp_path / "state.json"))
+        original = OutputManager(str(tmp_path / "original"))
+        other = OutputManager(str(tmp_path / "other"))
+        case = _make_case()
+
+        def interrupted(_pending, _output):
+            raise OSError("interrupted after journal")
+
+        monkeypatch.setattr(state, "_publish_pending_case", interrupted)
+        with state.writer(original):
+            state.initialize("test-model")
+            state.begin_run(_run_config(), count=1)
+            with pytest.raises(OSError):
+                state.commit_case(case, original)
+        monkeypatch.undo()
+
+        with pytest.raises(StateRecoveryError, match="different output folder"):
+            with state.writer(other):
+                pass
+        assert not (other.output_dir / case.filename).exists()
+        with state.writer(original):
+            assert state.case_count == 1
+
+    def test_recovery_fails_closed_if_stage_identity_changes(self, tmp_path, monkeypatch):
+        state_file = tmp_path / "state.json"
+        output = OutputManager(str(tmp_path / "output"))
+        state = GeneratorState(str(state_file))
+        case = _make_case()
+
+        def fail_before_publish(_pending, _output):
+            raise OSError("leave journal and stage")
+
+        monkeypatch.setattr(state, "_publish_pending_case", fail_before_publish)
+        with state.writer(output):
+            state.initialize("test-model")
+            state.begin_run(_run_config(), count=1)
+            with pytest.raises(OSError):
+                state.commit_case(case, output)
+        pending = json.loads(state_file.read_text(encoding="utf-8"))["pending_case"]
+        stage = output.output_dir / pending["stage_file"]
+        stage.unlink()
+        stage.write_text(pending["markdown"], encoding="utf-8")
+        monkeypatch.undo()
+
+        with pytest.raises(StateRecoveryError, match="identity changed"):
+            with state.writer(output):
+                pass
+        assert not (output.output_dir / case.filename).exists()
+
+    def test_run_resume_requires_exact_compatible_secret_free_configuration(self, tmp_path):
+        state = GeneratorState(str(tmp_path / "state.json"))
+        output = OutputManager(str(tmp_path / "output"))
+        with state.writer(output):
+            state.initialize("test-model")
+            state.begin_run(_run_config(), count=3)
+            state.set_run_status("stopped")
+            with pytest.raises(ValueError, match="different generation configuration"):
+                state.begin_run(_run_config(), count=4, resume=True)
+            changed = dict(_run_config(), model="other-model")
+            with pytest.raises(ValueError, match="different generation configuration"):
+                state.begin_run(changed, count=3, resume=True)
+            resumed = state.begin_run(_run_config(), count=3, resume=True)
+            assert resumed["status"] == "resuming"
+            assert resumed["completed"] == []
+            with pytest.raises(ValueError, match="credential field"):
+                state.begin_run(dict(_run_config(), api_key="never persist"), count=1)
+            for base_url in (
+                "https://user:password@example.test/v1",
+                "https://example.test/v1?api_key=hidden",
+                "https://example.test/v1#secret",
+            ):
+                with pytest.raises(ValueError, match="URL"):
+                    state.begin_run(dict(_run_config(), base_url=base_url), count=1)
+        raw = (tmp_path / "state.json").read_text(encoding="utf-8")
+        assert "never persist" not in raw
+        assert "password" not in raw
+
+    def test_corrupt_or_ambiguous_state_is_not_reset(self, tmp_path):
+        state_file = tmp_path / "state.json"
+        original = b'{"version":"1.0","cases":'
+        state_file.write_bytes(original)
+        state = GeneratorState(str(state_file))
+        with pytest.raises(StateRecoveryError, match="malformed"):
+            state.load()
+        assert state_file.read_bytes() == original
+        with pytest.raises(StateRecoveryError, match="malformed"):
+            with state.writer(OutputManager(str(tmp_path / "output"))):
+                pass
+        assert state_file.read_bytes() == original
+
+    def test_atomic_state_replace_preserves_old_file_on_replace_failure(self, tmp_path, monkeypatch):
+        state_file = tmp_path / "state.json"
+        state = GeneratorState(str(state_file))
+        state.initialize("model-before")
+        state.save()
+        original = state_file.read_bytes()
+        state.initialize("model-after")
+
+        def fail_replace(_source, _destination):
+            raise OSError("simulated replace failure")
+
+        monkeypatch.setattr(storage_module.os, "replace", fail_replace)
+        with pytest.raises(OSError, match="replace failure"):
+            state.save()
+        assert state_file.read_bytes() == original
+        assert not list(tmp_path.glob(".state.json.*.tmp"))
+
+    def test_subprocess_writer_lock_is_nonblocking_and_released_on_process_exit(self, tmp_path):
+        state_file = tmp_path / "state.json"
+        output_dir = tmp_path / "output"
+        output = OutputManager(str(output_dir))
+        state = GeneratorState(str(state_file))
+        busy_script = (
+            "from benchmark_case_generator.storage import GeneratorState, OutputManager, WriterLockError; "
+            f"s=GeneratorState({str(state_file)!r}); o=OutputManager({str(output_dir)!r}); "
+            "\ntry:\n with s.writer(o): pass\nexcept WriterLockError:\n print('busy')\n"
+        )
+        state_busy_script = (
+            "from benchmark_case_generator.storage import GeneratorState, OutputManager, WriterLockError; "
+            f"s=GeneratorState({str(state_file)!r}); o=OutputManager({str(tmp_path / 'other-output')!r}); "
+            "\ntry:\n with s.writer(o): pass\nexcept WriterLockError:\n print('busy')\n"
+        )
+        with state.writer(output):
+            for script in (busy_script, state_busy_script):
+                result = subprocess.run(
+                    [sys.executable, "-c", script],
+                    cwd=Path(__file__).resolve().parents[1],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert result.returncode == 0, result.stderr
+                assert "busy" in result.stdout
+
+        exit_script = (
+            "import os\n"
+            "from benchmark_case_generator.storage import GeneratorState, OutputManager\n"
+            f"s=GeneratorState({str(state_file)!r}); o=OutputManager({str(output_dir)!r})\n"
+            "with s.writer(o): os._exit(0)\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", exit_script],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        with state.writer(output):
+            assert state.case_count == 0

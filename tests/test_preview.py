@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QItemSelectionModel, QSize
+from PySide6.QtCore import QEventLoop, QItemSelectionModel, QObject, QThread, QSize, QTimer, Signal
 from PySide6.QtWidgets import QSizePolicy
 
 from benchmark_case_generator import gui
@@ -18,7 +18,7 @@ from benchmark_case_generator.case_packs import (
 )
 from benchmark_case_generator.client import ClientConfig
 from benchmark_case_generator.models import CasePlan, Difficulty, ExpectedConclusion, GeneratedCase
-from benchmark_case_generator.storage import GeneratorState
+from benchmark_case_generator.storage import GeneratorState, OutputManager
 from benchmark_case_generator.theme import BRANDING_GREEN, BRANDING_PURPLE
 
 
@@ -248,6 +248,35 @@ def test_generation_worker_rejects_model_drift_before_health_probe(tmp_path, mon
     assert restored_state.model_identifier == "model-a"
 
 
+def test_generation_worker_does_not_probe_when_writer_is_owned(tmp_path, monkeypatch):
+    calls = []
+
+    class FakeClient:
+        def __init__(self, config):
+            self.config = config
+
+        def check_health(self):
+            calls.append("health")
+            return True
+
+    monkeypatch.setattr(gui, "ModelClient", FakeClient)
+    state_file = tmp_path / "state.json"
+    output = OutputManager(str(tmp_path / "output"))
+    owner = GeneratorState(str(state_file))
+    worker = gui.GenerationWorker(
+        client_config=ClientConfig(model="model-a"),
+        output_dir=str(output.output_dir), state_file=str(state_file), count=1,
+        languages=["Python"], difficulties=[Difficulty.MEDIUM],
+        conclusion_distribution={ExpectedConclusion.BUG: 1.0}, max_retries=2,
+    )
+    errors = []
+    worker.error_occurred.connect(errors.append)
+    with owner.writer(output):
+        worker.run()
+    assert not calls
+    assert errors and "Another CaseForge process" in errors[0]
+
+
 def test_generation_worker_allows_same_model_resume_and_generation(tmp_path, monkeypatch):
     state_file = tmp_path / "state.json"
     state = GeneratorState(str(state_file))
@@ -329,6 +358,7 @@ def test_builtin_pack_generate_starts_provider_worker_and_disables_export(
             self.generation_complete = FakeSignal()
             self.cancelled = FakeSignal()
             self.error_occurred = FakeSignal()
+            self.finished = FakeSignal()
 
         def start(self):
             starts.append("started")
@@ -345,12 +375,11 @@ def test_builtin_pack_generate_starts_provider_worker_and_disables_export(
     assert window.export_pack_btn.isEnabled() is False
 
 
-def test_builtin_pack_close_cancels_active_worker_before_destruction(
+def test_builtin_pack_close_defers_window_close_until_worker_finishes(
     window, qapp, monkeypatch
 ):
     provider_started = threading.Event()
     allow_provider_return = threading.Event()
-    stop_called = threading.Event()
     calls = []
 
     class BlockingClient:
@@ -367,6 +396,7 @@ def test_builtin_pack_close_cancels_active_worker_before_destruction(
             return response["choices"][0]["message"]["content"]
 
     monkeypatch.setattr(gui, "ModelClient", BlockingClient)
+    window.show()
     window._generate_selected_pack()
     worker = window._pack_worker
     assert worker is not None
@@ -380,14 +410,26 @@ def test_builtin_pack_close_cancels_active_worker_before_destruction(
     original_stop = worker.stop
 
     def stop_and_release():
-        stop_called.set()
         original_stop()
-        allow_provider_return.set()
 
     monkeypatch.setattr(worker, "stop", stop_and_release)
+    loop = QEventLoop()
+    worker.finished.connect(loop.quit)
+    timed_out = []
+    timeout = QTimer()
+    timeout.setSingleShot(True)
+    timeout.timeout.connect(lambda: (timed_out.append(True), loop.quit()))
+    timeout.start(3000)
     window.close()
+    assert window._closing is True
+    assert window.isVisible()
+    assert worker.isRunning()
+    assert provider_started.is_set()
+    allow_provider_return.set()
+    loop.exec()
 
-    assert stop_called.is_set()
+    timeout.stop()
+    assert not timed_out, "worker did not finish after close requested cancellation"
     assert len(calls) == 1
     assert not worker.isRunning()
     assert worker.isFinished()
@@ -396,6 +438,129 @@ def test_builtin_pack_close_cancels_active_worker_before_destruction(
     qapp.processEvents()
     assert completed == []
     assert cancelled == [True]
+    assert not window.isVisible()
+
+
+def test_generation_start_is_blocked_until_owned_worker_finishes(window):
+    owned_worker = object()
+    window._worker = owned_worker
+
+    window._start_generation()
+
+    assert window._worker is owned_worker
+
+
+def test_repeated_generation_stop_is_idempotent_and_acknowledged(window):
+    stops = []
+
+    class StopWorker:
+        def stop(self):
+            stops.append(True)
+
+    window._worker = StopWorker()
+    window._generation_state = "generating"
+
+    window._cancel_generation()
+    window._cancel_generation()
+
+    assert stops == [True]
+    assert window._generation_state == "stopping"
+    assert window.status_label.text().startswith("Stopping")
+    assert not window.cancel_btn.isEnabled()
+
+
+def test_start_remains_disabled_until_generation_worker_exits(window):
+    completion_delivered = threading.Event()
+    allow_worker_exit = threading.Event()
+
+    class HeldWorker(QThread):
+        generation_complete = Signal(list)
+
+        def run(self):
+            self.generation_complete.emit([])
+            completion_delivered.set()
+            assert allow_worker_exit.wait(3), "test worker was not released"
+
+    worker = HeldWorker()
+    window._worker = worker
+    window.generate_btn.setEnabled(False)
+    worker.generation_complete.connect(window._on_generation_complete)
+    worker.finished.connect(window._on_generation_worker_finished)
+    completed_loop = QEventLoop()
+    worker.generation_complete.connect(completed_loop.quit)
+    timeout = QTimer()
+    timeout.setSingleShot(True)
+    timed_out = []
+    timeout.timeout.connect(lambda: (timed_out.append(True), completed_loop.quit()))
+    timeout.start(3000)
+    QTimer.singleShot(0, worker.start)
+    completed_loop.exec()
+
+    timeout.stop()
+    assert not timed_out, "worker did not emit its terminal result"
+    assert completion_delivered.is_set()
+    assert window._generation_state == "completed"
+    assert window._worker is worker
+    assert not window.generate_btn.isEnabled()
+
+    finished_loop = QEventLoop()
+    worker.finished.connect(finished_loop.quit)
+    finish_timeout = QTimer()
+    finish_timeout.setSingleShot(True)
+    finish_timed_out = []
+    finish_timeout.timeout.connect(lambda: (finish_timed_out.append(True), finished_loop.quit()))
+    finish_timeout.start(3000)
+    QTimer.singleShot(0, allow_worker_exit.set)
+    finished_loop.exec()
+
+    finish_timeout.stop()
+    assert not finish_timed_out, "worker did not exit"
+    assert window._worker is None
+    assert window.generate_btn.isEnabled()
+
+
+def test_late_generation_signal_from_old_worker_is_ignored(window):
+    class ProgressSource(QObject):
+        progress = Signal(int, int, str)
+
+    previous_worker = ProgressSource()
+    current_worker = ProgressSource()
+    window._worker = current_worker
+    window.progress_bar.setValue(0)
+    previous_worker.progress.connect(window._on_generation_progress)
+
+    previous_worker.progress.emit(3, 9, "stale progress")
+
+    assert window.progress_bar.value() == 0
+    assert window.status_label.text() != "stale progress"
+
+
+def test_connection_test_worker_is_singleton_until_finished(window, monkeypatch):
+    instances = []
+
+    class FakeSignal:
+        def connect(self, _slot):
+            pass
+
+    class FakeTester:
+        def __init__(self, config):
+            instances.append(self)
+            self.success = FakeSignal()
+            self.failure = FakeSignal()
+            self.finished = FakeSignal()
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(gui, "ConnectionTester", FakeTester)
+
+    window._test_connection()
+    first = window._tester
+    window._test_connection()
+
+    assert len(instances) == 1
+    assert window._tester is first
+    assert not window.test_connection_btn.isEnabled()
 
 
 def test_builtin_pack_worker_generation_freezes_prompts_and_export_uses_frozen_text(
@@ -549,7 +714,9 @@ def test_gui_settings_save_excludes_api_key_but_persists_ordinary_settings(
             self.progress = FakeSignal()
             self.case_generated = FakeSignal()
             self.generation_complete = FakeSignal()
+            self.generation_stopped = FakeSignal()
             self.error_occurred = FakeSignal()
+            self.finished = FakeSignal()
             self.client_config = kwargs["client_config"]
 
         def start(self):

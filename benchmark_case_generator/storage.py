@@ -1,57 +1,352 @@
-"""Storage management for generator state and output files."""
+"""Private generation state and output persistence.
 
-import json
+The generation writer is protected by non-blocking POSIX ``flock`` locks on
+stable sidecar files next to both the state file and output directory. This
+coordinates cooperating CaseForge processes on local filesystems that honor
+advisory locks. Lock files are deliberately retained: unlinking one while a
+process holds it can let another process lock a different inode.
+
+Each case commit uses a journal entry in the private state. The state is
+atomically replaced and synced before the Markdown output is published with an
+exclusive same-filesystem hard link; state is then atomically replaced again
+to mark the case committed and clear the journal. Recovery verifies a pending
+output byte-for-byte before finalizing it. The protocol assumes same-directory
+atomic replacement, hard-link creation, file ``fsync``, and directory ``fsync``
+work as documented by the local filesystem. Atomic rename by itself does not
+guarantee power-loss durability. Network and unusual filesystems may provide
+weaker guarantees.
+"""
+
+from __future__ import annotations
+
+import contextlib
 import hashlib
+import json
 import os
+import re
+import stat
+import tempfile
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
-from datetime import datetime
-from typing import Optional
+from typing import Iterator, Optional
+from urllib.parse import urlsplit
 
-from .models import GeneratedCase, CasePlan
+try:  # Keep the package importable on platforms without POSIX flock.
+    import fcntl
+except ImportError:  # pragma: no cover - exercised on non-POSIX hosts
+    fcntl = None
+
+from .models import CasePlan, GeneratedCase
+
+
+class WriterLockError(RuntimeError):
+    """The state/output pair is already owned by another writer."""
+
+
+class StateRecoveryError(RuntimeError):
+    """Private state or a pending case cannot be recovered safely."""
+
+
+_RUN_STATUSES = {
+    "generating",
+    "retrying",
+    "stopping",
+    "stopped",
+    "failed",
+    "completed",
+    "resuming",
+}
+_LIVE_RUN_STATUSES = {"generating", "retrying", "stopping", "resuming"}
+_CREDENTIAL_SUFFIXES = (
+    "api_key",
+    "authorization",
+    "credential",
+    "credentials",
+    "password",
+    "secret",
+    "bearer",
+    "access_token",
+    "refresh_token",
+    "auth_token",
+    "token",
+)
+
+
+def _fsync_directory(directory: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    descriptor = os.open(directory, flags)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _atomic_json_replace(path: Path, data: dict) -> None:
+    """Durably replace one JSON file using a temporary in the same directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = (json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode(
+        "utf-8"
+    )
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    temporary = Path(temporary_name)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        _fsync_directory(path.parent)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(descriptor)
+        with contextlib.suppress(FileNotFoundError):
+            temporary.unlink()
+        raise
+
+
+def _lock_file(path: Path, *, nonblocking: bool = True):
+    if fcntl is None:
+        raise OSError(
+            "Durable generation locking currently requires POSIX flock support on this platform."
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    stream = os.fdopen(descriptor, "a+b")
+    try:
+        operation = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+        fcntl.flock(stream.fileno(), operation)
+    except BlockingIOError as error:
+        stream.close()
+        raise WriterLockError(
+            "Another CaseForge process is using this generation state or output folder."
+        ) from error
+    except BaseException:
+        stream.close()
+        raise
+    return stream
+
+
+def _output_path(output: "OutputManager | str | Path") -> Path:
+    return output.output_dir if isinstance(output, OutputManager) else Path(output)
+
+
+def _secret_free_fingerprint_config(config: dict) -> str:
+    if not isinstance(config, dict):
+        raise ValueError("Generation configuration must be an object")
+
+    def inspect(value, path: str = "") -> None:
+        if isinstance(value, dict):
+            for key, nested in value.items():
+                if not isinstance(key, str):
+                    raise ValueError("Generation configuration keys must be text")
+                normalized = re.sub(r"[^a-z0-9]+", "_", key.casefold()).strip("_")
+                if any(
+                    normalized == suffix or normalized.endswith(f"_{suffix}")
+                    for suffix in _CREDENTIAL_SUFFIXES
+                ):
+                    raise ValueError(
+                        "Generation configuration contains a credential field; remove credentials before starting a run."
+                    )
+                inspect(nested, f"{path}.{key}" if path else key)
+        elif isinstance(value, list):
+            for index, nested in enumerate(value):
+                inspect(nested, f"{path}[{index}]")
+        elif isinstance(value, str):
+            endpoint_value = "url" in path.casefold() or "endpoint" in path.casefold()
+            if "://" in value:
+                try:
+                    parsed = urlsplit(value)
+                except ValueError as error:
+                    raise ValueError("Generation endpoint URL is invalid") from error
+                if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+                    raise ValueError("Generation endpoint URL must not contain user information")
+            else:
+                parsed = None
+            if endpoint_value and ("?" in value or "#" in value):
+                raise ValueError("Generation endpoint URL must not contain a query or fragment")
+            if parsed is not None and ("?" in value or "#" in value):
+                raise ValueError("Generation endpoint URL must not contain a query or fragment")
+
+    inspect(config)
+    try:
+        canonical = json.dumps(
+            config, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        )
+    except (TypeError, ValueError) as error:
+        raise ValueError("Generation configuration must contain only JSON values") from error
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 class GeneratorState:
-    """Manages the generator state file (private ground truth)."""
+    """Manages private ground truth, run metadata, and recoverable case commits."""
 
     def __init__(self, state_file: str):
         self.state_file = Path(state_file)
-        self._data: dict = {
+        self._data: dict = self._empty_data()
+        self._loaded = False
+        self._writer_output: Optional[OutputManager] = None
+        self._writer_locks = []
+
+    @staticmethod
+    def _empty_data() -> dict:
+        return {
             "version": "1.0",
             "generated_at": None,
             "model_identifier": None,
             "cases": [],
         }
-        self._loaded = False
 
     def load(self) -> list[GeneratedCase]:
-        """Load existing state from file. Returns list of existing cases."""
+        """Load existing state; malformed state is an error, never an empty run."""
         if not self.state_file.exists():
+            self._data = self._empty_data()
+            self._loaded = False
             return []
-        
-        with open(self.state_file, "r", encoding="utf-8") as f:
-            self._data = json.load(f)
-        
+
+        try:
+            with self.state_file.open("r", encoding="utf-8") as stream:
+                data = json.load(stream)
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            raise StateRecoveryError(
+                "Private generation state is unreadable or malformed; preserve the file and recover it before generating."
+            ) from error
+
+        if not isinstance(data, dict) or not isinstance(data.get("cases"), list):
+            raise StateRecoveryError(
+                "Private generation state has an invalid structure; it was not reset."
+            )
+        cases: list[GeneratedCase] = []
+        names: set[str] = set()
+        try:
+            for case_data in data["cases"]:
+                if not isinstance(case_data, dict):
+                    raise ValueError("case entry is not an object")
+                case = GeneratedCase.from_dict(case_data)
+                if not isinstance(case.filename, str) or not case.filename:
+                    raise ValueError("case filename is invalid")
+                if case.filename in names:
+                    raise ValueError("case filename is duplicated")
+                names.add(case.filename)
+                cases.append(case)
+            self._validate_run_records(data)
+            if "pending_case" in data and data["pending_case"] is not None:
+                if not isinstance(data["pending_case"], dict):
+                    raise ValueError("pending case is not an object")
+        except (KeyError, TypeError, ValueError) as error:
+            raise StateRecoveryError(
+                "Private generation state contains invalid case or run data; it was not reset."
+            ) from error
+
+        self._data = data
         self._loaded = True
-        cases = []
-        for case_data in self._data.get("cases", []):
-            cases.append(GeneratedCase.from_dict(case_data))
         return cases
 
+    @staticmethod
+    def _validate_run_records(data: dict) -> None:
+        runs = data.get("generation_runs", [])
+        if not isinstance(runs, list):
+            raise ValueError("generation_runs must be a list")
+        ids: set[str] = set()
+        case_names = {item.get("filename") for item in data["cases"]}
+        assigned: set[str] = set()
+        for run in runs:
+            if not isinstance(run, dict):
+                raise ValueError("run is not an object")
+            run_id = run.get("run_id")
+            total = run.get("total")
+            completed = run.get("completed")
+            status = run.get("status")
+            fingerprint = run.get("config_fingerprint")
+            if (
+                not isinstance(run_id, str)
+                or run.get("schema_version") != 1
+                or not run_id
+                or run_id in ids
+                or not isinstance(total, int)
+                or isinstance(total, bool)
+                or total < 1
+                or not isinstance(completed, list)
+                or any(not isinstance(name, str) or not name for name in completed)
+                or len(set(completed)) != len(completed)
+                or len(completed) > total
+                or (status == "completed" and len(completed) != total)
+                or any(name not in case_names or name in assigned for name in completed)
+                or status not in _RUN_STATUSES
+                or not isinstance(fingerprint, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+            ):
+                raise ValueError("run metadata is malformed")
+            ids.add(run_id)
+            assigned.update(completed)
+        active_id = data.get("active_run_id")
+        if active_id is not None and active_id not in ids:
+            raise ValueError("active run is missing")
+        if runs and active_id is None:
+            raise ValueError("run history has no active run")
+
+    @property
+    def cases(self) -> list[GeneratedCase]:
+        """Return committed private cases represented by the current state."""
+        return [GeneratedCase.from_dict(item) for item in self._data.get("cases", [])]
+
     def save(self) -> None:
-        """Save current state to file."""
+        """Atomically and durably save state, locking the state boundary if needed."""
+        if self._writer_output is not None:
+            _atomic_json_replace(self.state_file, self._data)
+            self._loaded = True
+            return
+        lock_path = self.state_file.with_name(f".{self.state_file.name}.caseforge.lock")
+        with _lock_file(lock_path, nonblocking=True):
+            _atomic_json_replace(self.state_file, self._data)
+        self._loaded = True
+
+    @contextmanager
+    def writer(self, output: "OutputManager | str | Path") -> Iterator["GeneratorState"]:
+        """Own and recover the state/output pair for one generation session."""
+        if self._writer_output is not None:
+            raise RuntimeError("Generation writer context is not reentrant")
+        output_manager = output if isinstance(output, OutputManager) else OutputManager(str(output))
+        output_dir = output_manager.output_dir
+        output_dir.mkdir(parents=True, exist_ok=True)
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.state_file, "w", encoding="utf-8") as f:
-            json.dump(self._data, f, indent=2, ensure_ascii=False)
+        lock_paths = {
+            output_dir / ".caseforge.lock",
+            self.state_file.with_name(f".{self.state_file.name}.caseforge.lock"),
+        }
+        locks = []
+        try:
+            for lock_path in sorted(lock_paths, key=lambda item: str(item.resolve())):
+                locks.append(_lock_file(lock_path))
+            self._writer_locks = locks
+            self._writer_output = output_manager
+            self.load()
+            output_manager.initialize()
+            self._recover_pending_case(output_manager)
+            self._recover_interrupted_run()
+            yield self
+        finally:
+            self._writer_output = None
+            self._writer_locks = []
+            for stream in reversed(locks):
+                with contextlib.suppress(OSError):
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                stream.close()
 
     def initialize(self, model_identifier: str) -> None:
-        """Initialize state with model info."""
-        self._data["generated_at"] = datetime.utcnow().isoformat() + "Z"
+        """Initialize state with model information without assigning legacy runs."""
+        self._data["generated_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         self._data["model_identifier"] = model_identifier
-        if not self._loaded:
-            self._loaded = True
+        self._loaded = True
 
     def add_case(self, case: GeneratedCase) -> None:
-        """Add a generated case to the state."""
+        """Add a legacy case record, rejecting duplicate filenames."""
+        if any(item.get("filename") == case.filename for item in self._data["cases"]):
+            raise ValueError("A case with this filename is already committed")
         self._data["cases"].append(case.to_dict())
 
     @property
@@ -62,21 +357,268 @@ class GeneratorState:
     def model_identifier(self) -> Optional[str]:
         return self._data.get("model_identifier")
 
+    @property
+    def active_run(self) -> Optional[dict]:
+        run_id = self._data.get("active_run_id")
+        for run in self._data.get("generation_runs", []):
+            if run.get("run_id") == run_id:
+                return dict(run, completed=list(run["completed"]))
+        return None
+
+    def begin_run(self, config: dict, count: int, resume: bool = False, *, run_id: Optional[str] = None) -> dict:
+        """Create a run or resume its latest compatible incomplete batch."""
+        self._require_writer()
+        if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+            raise ValueError("Generation case count must be a positive integer")
+        fingerprint = _secret_free_fingerprint_config(config)
+        if run_id is not None and not resume:
+            raise ValueError("A run identifier can only be selected when resuming")
+        run = self.active_run
+        if run_id is not None:
+            run = next((dict(item, completed=list(item["completed"])) for item in self._data.get("generation_runs", []) if item["run_id"] == run_id), None)
+        if resume:
+            if run is None:
+                raise ValueError("There is no generation batch available to resume")
+            if run["config_fingerprint"] != fingerprint or run["total"] != count:
+                raise ValueError("Cannot resume this batch with a different generation configuration")
+            if run["status"] == "completed":
+                return run
+            self._data["active_run_id"] = run["run_id"]
+            run["status"] = "resuming"
+            self._replace_active_run(run)
+        else:
+            run = {
+                "schema_version": 1,
+                "run_id": str(uuid.uuid4()),
+                "total": count,
+                "completed": [],
+                "status": "generating",
+                "config_fingerprint": fingerprint,
+                "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            }
+            self._data.setdefault("generation_runs", []).append(run)
+            self._data["active_run_id"] = run["run_id"]
+        self.save()
+        return dict(run, completed=list(run["completed"]))
+
+    def set_run_status(self, status: str) -> None:
+        """Persist the active run lifecycle state."""
+        self._require_writer()
+        if status not in _RUN_STATUSES:
+            raise ValueError(f"Unknown generation run status: {status}")
+        run = self._active_run_mutable()
+        run["status"] = status
+        self.save()
+
+    def commit_case(self, case: GeneratedCase, output: "OutputManager") -> GeneratedCase:
+        """Journal and publish a validated case as one recoverable commit."""
+        self._require_writer()
+        if output.output_dir.resolve() != self._writer_output.output_dir.resolve():
+            raise ValueError("Case output does not match the active generation writer")
+        run = self._active_run_mutable()
+        if any(item.get("filename") == case.filename for item in self._data["cases"]):
+            raise ValueError("A case with this filename is already committed")
+        if run["status"] not in {"generating", "retrying", "stopping", "resuming"}:
+            raise ValueError("The active generation run cannot accept a case")
+        if len(run["completed"]) >= run["total"]:
+            raise ValueError("The active generation run already has all requested cases")
+        if not isinstance(case.filename, str) or Path(case.filename).name != case.filename:
+            raise ValueError("Case filename must be a single safe filename")
+        if not case.filename.lower().endswith(".md"):
+            raise ValueError("Case output filename must use the .md extension")
+        if not isinstance(case.markdown_content, str):
+            raise ValueError("A case must contain validated Markdown before it can be committed")
+        target = output.output_dir / case.filename
+        if target.exists():
+            raise FileExistsError(f"Refusing to overwrite existing case output: {case.filename}")
+
+        markdown_hash = hashlib.sha256(case.markdown_content.encode("utf-8")).hexdigest()
+        case.markdown_sha256 = markdown_hash
+        transaction_id = str(uuid.uuid4())
+        staged = output._stage_case(
+            transaction_id, case.markdown_content.encode("utf-8")
+        )
+        pending = {
+            "schema_version": 1,
+            "transaction_id": transaction_id,
+            "run_id": run["run_id"],
+            "output_dir": str(output.output_dir.expanduser().resolve()),
+            "filename": case.filename,
+            "sha256": markdown_hash,
+            "markdown": case.markdown_content,
+            "case": case.to_dict(),
+            "stage_file": staged["filename"],
+            "stage_device": staged["device"],
+            "stage_inode": staged["inode"],
+        }
+        self._data["pending_case"] = pending
+        self.save()  # Durable journal makes an admitted commit recoverable.
+        self._publish_pending_case(pending, output)
+        self._finalize_pending_case(pending)
+        with contextlib.suppress(OSError):
+            output._remove_stage(pending["stage_file"])
+        output._record_published(case.filename)
+        return case
+
     def ensure_model_compatible(self, active_model: str) -> None:
         """Reject resuming persisted cases with a different model identity."""
-
         persisted_model = self.model_identifier
         if persisted_model is not None and persisted_model != active_model:
-            # Keep the diagnostic deliberately free of model values and
-            # credentials. Historical provenance remains unchanged.
             raise ValueError(
                 "Cannot resume this generation state with a different model; "
                 "start a new run for a different model."
             )
 
+    def _require_writer(self) -> None:
+        if self._writer_output is None:
+            raise RuntimeError("This operation requires `with state.writer(output):`")
+
+    def _active_run_mutable(self) -> dict:
+        run_id = self._data.get("active_run_id")
+        for run in self._data.get("generation_runs", []):
+            if run.get("run_id") == run_id:
+                return run
+        raise ValueError("There is no active generation run")
+
+    def _replace_active_run(self, replacement: dict) -> None:
+        for index, run in enumerate(self._data.get("generation_runs", [])):
+            if run.get("run_id") == replacement["run_id"]:
+                self._data["generation_runs"][index] = replacement
+                return
+        raise ValueError("The active generation run is missing")
+
+    def _recover_interrupted_run(self) -> None:
+        run = self.active_run
+        if run is None or run["status"] not in _LIVE_RUN_STATUSES:
+            return
+        status = "completed" if len(run["completed"]) == run["total"] else "stopped"
+        self._active_run_mutable()["status"] = status
+        self.save()
+
+    def _recover_pending_case(self, output: "OutputManager") -> None:
+        pending = self._data.get("pending_case")
+        if pending is None:
+            return
+        try:
+            if pending.get("schema_version") != 1:
+                raise ValueError("unknown journal version")
+            transaction_id = str(uuid.UUID(pending["transaction_id"]))
+            filename = pending["filename"]
+            run_id = pending["run_id"]
+            if pending["output_dir"] != str(output.output_dir.expanduser().resolve()):
+                raise StateRecoveryError(
+                    "The pending case belongs to a different output folder; select the original folder to recover it."
+                )
+            markdown = pending["markdown"]
+            expected_hash = pending["sha256"]
+            case_data = pending["case"]
+            if not isinstance(filename, str) or Path(filename).name != filename:
+                raise ValueError("unsafe filename")
+            if not filename.lower().endswith(".md") or not isinstance(markdown, str):
+                raise ValueError("invalid output data")
+            if not isinstance(expected_hash, str) or hashlib.sha256(markdown.encode("utf-8")).hexdigest() != expected_hash:
+                raise ValueError("journal content hash mismatch")
+            expected_stage_name = f".caseforge-stage-{transaction_id}.tmp"
+            if pending["stage_file"] != expected_stage_name:
+                raise ValueError("stage filename does not match transaction")
+            if (
+                not isinstance(pending["stage_device"], int)
+                or isinstance(pending["stage_device"], bool)
+                or not isinstance(pending["stage_inode"], int)
+                or isinstance(pending["stage_inode"], bool)
+            ):
+                raise ValueError("stage identity is invalid")
+            case = GeneratedCase.from_dict(case_data)
+            if (
+                case.filename != filename
+                or case.markdown_content != markdown
+                or case.markdown_sha256 != expected_hash
+            ):
+                raise ValueError("journal case does not match its output")
+            run = next(
+                (item for item in self._data.get("generation_runs", []) if item["run_id"] == run_id),
+                None,
+            )
+            if run is None or run_id != self._data.get("active_run_id"):
+                raise ValueError("journal run is not active")
+            if filename in run["completed"]:
+                raise ValueError("pending filename is already marked complete")
+            if any(item.get("filename") == filename for item in self._data["cases"]):
+                raise ValueError("pending filename is already committed")
+            target = output.output_dir / filename
+            stage = output.output_dir / pending["stage_file"]
+            stage_identity = output._file_identity(stage)
+            expected_stage_identity = (pending["stage_device"], pending["stage_inode"])
+            if stage_identity is not None and stage_identity != expected_stage_identity:
+                raise StateRecoveryError(
+                    "Cannot recover a pending case because its staged file identity changed. Preserve all files and resolve manually."
+                )
+            if target.exists():
+                target_identity = output._file_identity(target)
+                if target_identity != expected_stage_identity:
+                    raise StateRecoveryError(
+                        f"Cannot recover case {filename}: an output already exists without proof that this transaction created it. Preserve both and resolve the conflict manually."
+                    )
+                if target.read_bytes() != markdown.encode("utf-8"):
+                    raise StateRecoveryError(
+                        f"Cannot recover case {filename}: the staged output inode has unexpected contents. Preserve all files and resolve manually."
+                    )
+            else:
+                if stage_identity is None:
+                    # The journal is durable and the output is absent, so its
+                    # exact validated bytes can be staged again safely.
+                    staged = output._stage_case(transaction_id, markdown.encode("utf-8"))
+                    pending["stage_device"] = staged["device"]
+                    pending["stage_inode"] = staged["inode"]
+                    self.save()
+                elif stage.read_bytes() != markdown.encode("utf-8"):
+                    raise StateRecoveryError(
+                        "Cannot recover a pending case because its staged bytes do not match the private journal. Preserve all files and resolve manually."
+                    )
+                self._publish_pending_case(pending, output)
+            self._finalize_pending_case(pending)
+            with contextlib.suppress(OSError):
+                output._remove_stage(pending["stage_file"])
+            output._record_published(filename)
+        except StateRecoveryError:
+            raise
+        except (KeyError, OSError, TypeError, ValueError) as error:
+            raise StateRecoveryError(
+                "A pending case transaction is invalid or ambiguous; preserve the private state and outputs for recovery."
+            ) from error
+
+    @staticmethod
+    def _publish_pending_case(pending: dict, output: "OutputManager") -> None:
+        filename = pending["filename"]
+        stage = pending["stage_file"]
+        output._publish_stage(
+            stage,
+            filename,
+            (pending["stage_device"], pending["stage_inode"]),
+        )
+
+    def _finalize_pending_case(self, pending: dict) -> None:
+        case = GeneratedCase.from_dict(pending["case"])
+        run = next(
+            (item for item in self._data.get("generation_runs", []) if item["run_id"] == pending["run_id"]),
+            None,
+        )
+        if run is None:
+            raise StateRecoveryError("Pending case refers to a missing generation run")
+        if case.filename in run["completed"]:
+            raise StateRecoveryError("Pending case is already marked complete")
+        if any(item.get("filename") == case.filename for item in self._data["cases"]):
+            raise StateRecoveryError("Pending case is already committed")
+        self._data["cases"].append(case.to_dict())
+        run["completed"].append(case.filename)
+        if len(run["completed"]) > run["total"]:
+            raise StateRecoveryError("Pending case exceeds the generation run's requested count")
+        self._data.pop("pending_case", None)
+        self.save()
+
 
 class OutputManager:
-    """Manages output directory and markdown file writing."""
+    """Manages output directory and exclusive Markdown file publication."""
 
     def __init__(self, output_dir: str):
         self.output_dir = Path(output_dir)
@@ -84,53 +626,94 @@ class OutputManager:
         self._existing_files: set[str] = set()
 
     def initialize(self) -> None:
-        """Create output directory and scan for existing files."""
+        """Create output directory and scan numbered Markdown files."""
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        
-        # Find existing numbered files
-        existing = []
-        for f in self.output_dir.glob("*.md"):
-            stem = f.stem
+        existing: list[int] = []
+        markdown_files = list(self.output_dir.glob("*.md"))
+        self._existing_files = {path.name for path in markdown_files}
+        for path in markdown_files:
+            stem = path.stem
             if "_" in stem:
                 try:
-                    num = int(stem.split("_")[0])
-                    existing.append(num)
+                    existing.append(int(stem.split("_")[0]))
                 except ValueError:
                     pass
-        
-        if existing:
-            self._next_index = max(existing) + 1
-            self._existing_files = {f.name for f in self.output_dir.glob("*.md")}
+        self._next_index = max(existing, default=0) + 1
 
     def get_next_filename(self, name_hint: str) -> str:
-        """Generate the next filename."""
-        # Sanitize name hint for filesystem
+        """Generate the next numbered filename."""
         safe_name = "".join(c for c in name_hint if c.isalnum() or c in " -_").strip()
         safe_name = safe_name.replace(" ", "_").lower()[:30]
         if not safe_name:
             safe_name = "case"
-        
-        filename = f"{self._next_index:03d}_{safe_name}.md"
-        return filename
+        return f"{self._next_index:03d}_{safe_name}.md"
 
     def write_case(self, filename: str, content: str) -> str:
-        """Write a markdown file and return its SHA-256."""
-        filepath = self.output_dir / filename
-        
-        # Never overwrite
-        if filepath.exists():
-            raise FileExistsError(f"File {filename} already exists")
-        
-        with open(filepath, "w", encoding="utf-8") as f:
-            f.write(content)
-        
-        self._next_index += 1
+        """Write a Markdown file without replacement and return its SHA-256."""
+        if not isinstance(content, str):
+            raise TypeError("Case content must be text")
+        with _lock_file(self.output_dir / ".caseforge.lock"):
+            digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            transaction_id = str(uuid.uuid4())
+            staged = self._stage_case(transaction_id, content.encode("utf-8"))
+            self._publish_stage(
+                staged["filename"], filename, (staged["device"], staged["inode"])
+            )
+            with contextlib.suppress(OSError):
+                self._remove_stage(staged["filename"])
+            self._record_published(filename)
+            return digest
+
+    def _stage_case(self, transaction_id: str, content: bytes) -> dict:
+        if str(uuid.UUID(transaction_id)) != transaction_id:
+            raise ValueError("Invalid output transaction identifier")
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        stage_name = f".caseforge-stage-{transaction_id}.tmp"
+        stage = self.output_dir / stage_name
+        with stage.open("xb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+            file_stat = os.fstat(stream.fileno())
+        _fsync_directory(self.output_dir)
+        return {"filename": stage_name, "device": file_stat.st_dev, "inode": file_stat.st_ino}
+
+    @staticmethod
+    def _file_identity(path: Path) -> Optional[tuple[int, int]]:
+        try:
+            file_stat = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise StateRecoveryError(f"Expected a regular file at {path.name}")
+        return file_stat.st_dev, file_stat.st_ino
+
+    def _publish_stage(
+        self, stage_name: str, filename: str, identity: tuple[int, int]
+    ) -> None:
+        if not filename or filename in {".", ".."} or Path(filename).name != filename or "/" in filename or "\\" in filename or "\x00" in filename:
+            raise ValueError("Output filename must be a single safe filename")
+        stage = self.output_dir / stage_name
+        if self._file_identity(stage) != identity:
+            raise StateRecoveryError("Staged output identity does not match its transaction")
+        destination = self.output_dir / filename
+        os.link(stage, destination)  # Atomic, exclusive: never replaces a target.
+        _fsync_directory(self.output_dir)
+
+    def _remove_stage(self, stage_name: str) -> None:
+        stage = self.output_dir / stage_name
+        try:
+            stage.unlink()
+        except FileNotFoundError:
+            return
+        _fsync_directory(self.output_dir)
+
+    def _record_published(self, filename: str) -> None:
         self._existing_files.add(filename)
-        
-        # Compute SHA-256
-        sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
-        return sha256
+        match = re.match(r"^(\d+)_", filename)
+        if match:
+            self._next_index = max(self._next_index, int(match.group(1)) + 1)
 
     def file_exists(self, filename: str) -> bool:
-        """Check if a file already exists."""
+        """Check whether a named output exists on disk or in the current scan."""
         return filename in self._existing_files or (self.output_dir / filename).exists()

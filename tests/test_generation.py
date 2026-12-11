@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch, MagicMock
 import json
 import math
 import tempfile
+import threading
 from pathlib import Path
 
 from benchmark_case_generator.generation import (
@@ -19,6 +20,11 @@ from benchmark_case_generator.models import (
 from benchmark_case_generator.client import ClientConfig, ModelClient
 from benchmark_case_generator.diversity import DiversityTracker
 from benchmark_case_generator.storage import GeneratorState, OutputManager
+from benchmark_case_generator.lifecycle import (
+    GenerationCancelled,
+    GenerationControl,
+    GenerationFailed,
+)
 
 
 class MockModelClient:
@@ -829,3 +835,280 @@ class TestMarkdownValidation:
     )
     def test_rejects_empty_unclosed_or_inline_backticks(self, generator, markdown):
         assert generator._validate_markdown(markdown) is False
+
+
+def _durable_generator(tmp_path, client, control=None, **kwargs):
+    output = OutputManager(str(tmp_path / "output"))
+    state = GeneratorState(str(tmp_path / "state.json"))
+    return CaseGenerator(
+        client=client,
+        diversity_tracker=DiversityTracker(),
+        output_manager=output,
+        state=state,
+        conclusion_distribution={ExpectedConclusion.BUG: 1.0},
+        languages=["Python"],
+        difficulty=Difficulty.MEDIUM,
+        control=control,
+        **kwargs,
+    ), state, output
+
+
+def _durable_responses():
+    plans = [
+        json.dumps({
+            "title": "Page Boundary Case",
+            "language": "Python",
+            "technical_domain": "bounds/indexing",
+            "primary_concept": "pagination end index drops the final requested element",
+            "failure_mechanism": "inclusive range endpoint is calculated as exclusive",
+            "expected_conclusion": "BUG",
+            "difficulty": "medium",
+            "code_shape": "function",
+            "semantic_signature": "pagination_endpoint_off_by_one",
+            "case_summary": "tests page slicing boundaries",
+        }),
+        json.dumps({
+            "title": "File Handle Case",
+            "language": "Python",
+            "technical_domain": "resource management",
+            "primary_concept": "file stream leaks when decoding fails before cleanup",
+            "failure_mechanism": "exception exits before stream close",
+            "expected_conclusion": "BUG",
+            "difficulty": "medium",
+            "code_shape": "function",
+            "semantic_signature": "file_stream_exception_cleanup",
+            "case_summary": "tests file cleanup after decode failure",
+        }),
+    ]
+    markdown = [
+        "# Page boundary review\n```python\ndef page(items, offset, width):\n    end = offset + width - 1\n    return [items[index] for index in range(offset, end)]\n```",
+        "# File stream review\n```python\ndef read_config(path):\n    stream = open(path, encoding=\"utf-8\")\n    try:\n        text = stream.read()\n        return decode_document(text)\n    except UnicodeError as error:\n        raise ValueError(\"invalid file\") from error\n```",
+    ]
+    return plans, markdown
+
+
+class TestGenerationCancellation:
+    def test_stop_after_commit_reservation_preserves_case_and_stops_batch(self, tmp_path, monkeypatch):
+        plans, markdown = _durable_responses()
+        control = GenerationControl()
+        client = MockModelClient(plans, markdown)
+        generator, state, output = _durable_generator(tmp_path, client, control)
+        entered, release = threading.Event(), threading.Event()
+        original = state.commit_case
+        outcomes = []
+
+        def held_commit(case, manager):
+            entered.set()
+            assert release.wait(3)
+            return original(case, manager)
+
+        monkeypatch.setattr(state, "commit_case", held_commit)
+
+        def run():
+            try:
+                generator.generate_cases(2)
+            except BaseException as error:
+                outcomes.append(error)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        try:
+            assert entered.wait(3)
+            control.request_stop()
+        finally:
+            release.set()
+        thread.join(3)
+        assert not thread.is_alive()
+        assert len(outcomes) == 1 and isinstance(outcomes[0], GenerationCancelled)
+        restored = GeneratorState(str(state.state_file))
+        assert len(restored.load()) == 1
+        assert restored.active_run["status"] == "stopped"
+        assert len(list(output.output_dir.glob("*.md"))) == 1
+        assert client.plan_call_count == client.case_call_count == 1
+
+    def test_stop_before_request_admission_marks_run_stopped(self, tmp_path):
+        plans, markdown = _durable_responses()
+        client = MockModelClient(plans, markdown)
+        control = GenerationControl()
+        control.request_stop()
+        generator, state, _output = _durable_generator(tmp_path, client, control)
+
+        with pytest.raises(GenerationCancelled):
+            generator.generate_cases(1)
+
+        assert client.requests == []
+        persisted = GeneratorState(str(state.state_file))
+        persisted.load()
+        assert persisted.active_run["status"] == "stopped"
+        assert persisted.case_count == 0
+
+    def test_stop_during_blocked_provider_request_discards_late_response(self, tmp_path):
+        plans, markdown = _durable_responses()
+        entered = threading.Event()
+        release = threading.Event()
+
+        class BlockingClient:
+            config = ClientConfig(model="mock-model")
+
+            def __init__(self):
+                self.calls = 0
+
+            def chat_completion(self, messages, **kwargs):
+                self.calls += 1
+                entered.set()
+                if not release.wait(timeout=3):
+                    raise RuntimeError("controlled request timed out")
+                return {"choices": [{"message": {"content": plans[0]}}]}
+
+            def extract_content(self, response):
+                return response["choices"][0]["message"]["content"]
+
+        client = BlockingClient()
+        control = GenerationControl()
+        generator, state, output = _durable_generator(tmp_path, client, control)
+        outcomes = []
+
+        def run_generation():
+            try:
+                generator.generate_cases(1)
+            except BaseException as error:
+                outcomes.append(error)
+
+        worker = threading.Thread(target=run_generation)
+        worker.start()
+        try:
+            assert entered.wait(timeout=3)
+            control.request_stop()
+        finally:
+            release.set()
+        worker.join(timeout=3)
+
+        assert not worker.is_alive()
+        assert len(outcomes) == 1 and isinstance(outcomes[0], GenerationCancelled)
+        assert client.calls == 1
+        assert list(output.output_dir.glob("*.md")) == []
+        persisted = GeneratorState(str(state.state_file))
+        persisted.load()
+        assert persisted.case_count == 0
+        assert persisted.active_run["status"] == "stopped"
+
+    def test_stop_after_first_commit_preserves_it_and_resume_generates_only_missing_slot(
+        self, tmp_path
+    ):
+        plans, markdown = _durable_responses()
+        first_client = MockModelClient(plans, markdown)
+        control = GenerationControl()
+        first_generator, first_state, first_output = _durable_generator(
+            tmp_path, first_client, control
+        )
+
+        def stop_after_commit(_case):
+            control.request_stop()
+
+        with pytest.raises(GenerationCancelled):
+            first_generator.generate_cases(2, on_case=stop_after_commit)
+
+        persisted = GeneratorState(str(first_state.state_file))
+        persisted.load()
+        assert persisted.case_count == 1
+        assert persisted.active_run["status"] == "stopped"
+        assert len(list(first_output.output_dir.glob("*.md"))) == 1
+        original_run_id = persisted.active_run["run_id"]
+        with persisted.writer(first_output):
+            persisted.begin_run({"model": "another batch"}, 1)
+            persisted.set_run_status("stopped")
+
+        resume_client = MockModelClient(plans[1:], markdown[1:])
+        resume_generator, resume_state, resume_output = _durable_generator(
+            tmp_path, resume_client
+        )
+        resumed = resume_generator.generate_cases(2, resume=True, resume_run_id=original_run_id)
+
+        assert len(resumed) == 1
+        assert resume_client.plan_call_count == 1
+        assert resume_client.case_call_count == 1
+        assert resume_state.case_count == 2
+        assert len(list(resume_output.output_dir.glob("*.md"))) == 2
+        assert resume_state.active_run["status"] == "completed"
+
+    def test_failed_provider_error_is_not_printed_or_retried_after_stop(self, tmp_path, capsys):
+        class FailingClient:
+            config = ClientConfig(model="mock-model")
+
+            def __init__(self, control):
+                self.control = control
+                self.calls = 0
+
+            def chat_completion(self, messages, **kwargs):
+                self.calls += 1
+                self.control.request_stop()
+                raise RuntimeError("provider response included secret-token-value")
+
+            def extract_content(self, response):
+                raise AssertionError("no response is expected")
+
+        control = GenerationControl()
+        client = FailingClient(control)
+        generator, _state, _output = _durable_generator(tmp_path, client, control)
+
+        with pytest.raises(GenerationCancelled):
+            generator.generate_cases(1)
+
+        assert client.calls == 1
+        assert "secret-token-value" not in capsys.readouterr().out
+
+    def test_retry_exhaustion_marks_run_failed_and_raises(self, tmp_path, capsys):
+        class FailingClient:
+            config = ClientConfig(model="mock-model")
+
+            def chat_completion(self, messages, **kwargs):
+                raise RuntimeError("secret-token-value")
+
+            def extract_content(self, response):
+                raise AssertionError("no response is expected")
+
+        generator, state, _output = _durable_generator(
+            tmp_path,
+            FailingClient(),
+            max_retries=2,
+        )
+
+        with pytest.raises(GenerationFailed):
+            generator.generate_cases(1)
+
+        persisted = GeneratorState(str(state.state_file))
+        persisted.load()
+        assert persisted.active_run["status"] == "failed"
+        assert "secret-token-value" not in capsys.readouterr().out
+
+
+class TestGenerationControl:
+    def test_stop_wins_later_request_admissions_but_not_reserved_commit(self):
+        control = GenerationControl()
+        control.admit_request()
+        control.begin_commit()
+        control.request_stop()
+        control.request_stop()
+
+        with pytest.raises(GenerationCancelled):
+            control.admit_request()
+        with pytest.raises(GenerationCancelled):
+            control.begin_commit()
+
+
+def test_run_configuration_excludes_secret_fields_and_rejects_ambiguous_endpoint(tmp_path):
+    plans, markdown = _durable_responses()
+    client = MockModelClient(plans, markdown)
+    generator, _state, _output = _durable_generator(tmp_path, client)
+    safe = generator._effective_run_config(
+        {
+            "api_key": "secret-value",
+            "nested": {"authorization": "bearer secret-value", "theme": "dark"},
+        }
+    )
+
+    assert "secret-value" not in json.dumps(safe)
+    assert "api_key" not in json.dumps(safe)
+    assert safe["nested"] == {"theme": "dark"}
+    with pytest.raises(ValueError, match="cannot be persisted safely"):
+        generator._scrub_run_config({"endpoint": "https://user:pass@example.test/v1?token=hidden"})
