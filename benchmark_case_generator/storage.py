@@ -1,6 +1,6 @@
 """Private generation state and output persistence.
 
-The generation writer is protected by non-blocking POSIX ``flock`` locks on
+The generation writer uses nonblocking POSIX flock or Windows byte locks on
 stable sidecar files next to both the state file and output directory. This
 coordinates cooperating CaseForge processes on local filesystems that honor
 advisory locks. Lock files are deliberately retained: unlinking one while a
@@ -10,16 +10,18 @@ Each case commit uses a journal entry in the private state. The state is
 atomically replaced and synced before the Markdown output is published with an
 exclusive same-filesystem hard link; state is then atomically replaced again
 to mark the case committed and clear the journal. Recovery verifies a pending
-output byte-for-byte before finalizing it. The protocol assumes same-directory
-atomic replacement, hard-link creation, file ``fsync``, and directory ``fsync``
-work as documented by the local filesystem. Atomic rename by itself does not
-guarantee power-loss durability. Network and unusual filesystems may provide
-weaker guarantees.
+output byte-for-byte before finalizing it. Both platforms fsync file contents
+and close temporary files before replacement or linking. Linux additionally
+fsyncs directories. On local Windows NTFS we support process-crash recovery
+once the journal is installed, without a directory metadata flush or power-loss
+guarantee. Use a private, access-controlled state directory on Windows (file
+permissions inherit its ACL). Network and shared filesystems are unverified.
 """
 
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -33,10 +35,13 @@ from pathlib import Path
 from typing import Iterator, Optional
 from urllib.parse import urlsplit
 
-try:  # Keep the package importable on platforms without POSIX flock.
-    import fcntl
-except ImportError:  # pragma: no cover - exercised on non-POSIX hosts
-    fcntl = None
+if os.name == "nt":
+    import msvcrt
+else:
+    try:
+        import fcntl
+    except ImportError:  # Keep non-writing operations available on other hosts.
+        fcntl = None
 
 from .models import CasePlan, GeneratedCase
 
@@ -75,6 +80,9 @@ _CREDENTIAL_SUFFIXES = (
 
 
 def _fsync_directory(directory: Path) -> None:
+    if os.name == "nt":
+        # The Windows CRT cannot open a directory for fsync. See module contract.
+        return
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     descriptor = os.open(directory, flags)
     try:
@@ -84,7 +92,7 @@ def _fsync_directory(directory: Path) -> None:
 
 
 def _atomic_json_replace(path: Path, data: dict) -> None:
-    """Durably replace one JSON file using a temporary in the same directory."""
+    """Replace one JSON file using a synced temporary in the same directory."""
     path.parent.mkdir(parents=True, exist_ok=True)
     encoded = (json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode(
         "utf-8"
@@ -94,41 +102,54 @@ def _atomic_json_replace(path: Path, data: dict) -> None:
     )
     temporary = Path(temporary_name)
     try:
-        os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(encoded)
-            stream.flush()
-            os.fsync(stream.fileno())
+        # Keep one owner even if stream construction fails. Windows requires
+        # the temporary handle closed before replacement or cleanup.
+        try:
+            if os.name != "nt":
+                os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "wb", closefd=False) as stream:
+                stream.write(encoded)
+                stream.flush()
+                os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
         os.replace(temporary, path)
         _fsync_directory(path.parent)
     except BaseException:
-        with contextlib.suppress(OSError):
-            os.close(descriptor)
         with contextlib.suppress(FileNotFoundError):
             temporary.unlink()
         raise
 
 
-def _lock_file(path: Path, *, nonblocking: bool = True):
-    if fcntl is None:
-        raise OSError(
-            "Durable generation locking currently requires POSIX flock support on this platform."
-        )
+@contextmanager
+def _lock_file(path: Path) -> Iterator[None]:
+    """Own a stable sidecar via an independent, non-inheritable descriptor."""
+    if os.name != "nt" and fcntl is None:
+        raise OSError("Generation requires Windows byte locks or POSIX flock support.")
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-    stream = os.fdopen(descriptor, "a+b")
     try:
-        operation = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
-        fcntl.flock(stream.fileno(), operation)
-    except BlockingIOError as error:
-        stream.close()
-        raise WriterLockError(
-            "Another CaseForge process is using this generation state or output folder."
-        ) from error
-    except BaseException:
-        stream.close()
-        raise
-    return stream
+        try:
+            if os.name == "nt":
+                # Fresh descriptor stays at offset zero. Locking past EOF is valid.
+                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
+            raise WriterLockError(
+                "Another CaseForge process is using this generation state or output folder."
+            ) from error
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
 
 
 def _output_path(output: "OutputManager | str | Path") -> Path:
@@ -190,7 +211,6 @@ class GeneratorState:
         self._data: dict = self._empty_data()
         self._loaded = False
         self._writer_output: Optional[OutputManager] = None
-        self._writer_locks = []
 
     @staticmethod
     def _empty_data() -> dict:
@@ -295,13 +315,13 @@ class GeneratorState:
         return [GeneratedCase.from_dict(item) for item in self._data.get("cases", [])]
 
     def save(self) -> None:
-        """Atomically and durably save state, locking the state boundary if needed."""
+        """Atomically save state, locking the state boundary if needed."""
         if self._writer_output is not None:
             _atomic_json_replace(self.state_file, self._data)
             self._loaded = True
             return
         lock_path = self.state_file.with_name(f".{self.state_file.name}.caseforge.lock")
-        with _lock_file(lock_path, nonblocking=True):
+        with _lock_file(lock_path):
             _atomic_json_replace(self.state_file, self._data)
         self._loaded = True
 
@@ -318,24 +338,18 @@ class GeneratorState:
             output_dir / ".caseforge.lock",
             self.state_file.with_name(f".{self.state_file.name}.caseforge.lock"),
         }
-        locks = []
-        try:
+        with contextlib.ExitStack() as locks:
             for lock_path in sorted(lock_paths, key=lambda item: str(item.resolve())):
-                locks.append(_lock_file(lock_path))
-            self._writer_locks = locks
+                locks.enter_context(_lock_file(lock_path))
             self._writer_output = output_manager
-            self.load()
-            output_manager.initialize()
-            self._recover_pending_case(output_manager)
-            self._recover_interrupted_run()
-            yield self
-        finally:
-            self._writer_output = None
-            self._writer_locks = []
-            for stream in reversed(locks):
-                with contextlib.suppress(OSError):
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
-                stream.close()
+            try:
+                self.load()
+                output_manager.initialize()
+                self._recover_pending_case(output_manager)
+                self._recover_interrupted_run()
+                yield self
+            finally:
+                self._writer_output = None
 
     def initialize(self, model_identifier: str) -> None:
         """Initialize state with model information without assigning legacy runs."""
@@ -452,7 +466,7 @@ class GeneratorState:
             "stage_inode": staged["inode"],
         }
         self._data["pending_case"] = pending
-        self.save()  # Durable journal makes an admitted commit recoverable.
+        self.save()  # Process-crash recovery begins with journal installation.
         self._publish_pending_case(pending, output)
         self._finalize_pending_case(pending)
         with contextlib.suppress(OSError):
@@ -565,7 +579,7 @@ class GeneratorState:
                     )
             else:
                 if stage_identity is None:
-                    # The journal is durable and the output is absent, so its
+                    # The journal is present and the output is absent, so its
                     # exact validated bytes can be staged again safely.
                     staged = output._stage_case(transaction_id, markdown.encode("utf-8"))
                     pending["stage_device"] = staged["device"]

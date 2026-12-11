@@ -3,6 +3,7 @@
 import pytest
 import json
 import hashlib
+import multiprocessing
 import tempfile
 import subprocess
 import sys
@@ -49,6 +50,25 @@ def _run_config():
         "max_retries": 3,
         "conclusion_distribution": {"BUG": 1.0},
     }
+
+
+def _hold_pending_commit(state_file, output_dir, published, ready):
+    state = GeneratorState(str(state_file))
+    output = OutputManager(str(output_dir))
+
+    def pause(*args):
+        ready.set()
+        multiprocessing.Event().wait(60)
+        raise TimeoutError("Parent did not terminate the writer")
+
+    if published:
+        state._finalize_pending_case = pause
+    else:
+        state._publish_pending_case = pause
+    with state.writer(output):
+        state.initialize("test-model")
+        state.begin_run(_run_config(), count=2)
+        state.commit_case(_make_case(), output)
 
 
 class TestGeneratorState:
@@ -368,7 +388,7 @@ class TestRecoverableGenerationCommits:
 
         # Same bytes do not establish that the user's file belongs to this tx.
         target = output.output_dir / case.filename
-        target.write_text(case.markdown_content, encoding="utf-8")
+        target.write_bytes(case.markdown_content.encode("utf-8"))
         monkeypatch.undo()
         with pytest.raises(StateRecoveryError, match="without proof"):
             with state.writer(output):
@@ -417,8 +437,9 @@ class TestRecoverableGenerationCommits:
                 state.commit_case(case, output)
         pending = json.loads(state_file.read_text(encoding="utf-8"))["pending_case"]
         stage = output.output_dir / pending["stage_file"]
-        stage.unlink()
-        stage.write_text(pending["markdown"], encoding="utf-8")
+        # Keep the old file alive so the filesystem cannot recycle its identity.
+        stage.rename(stage.with_suffix(".original"))
+        stage.write_bytes(pending["markdown"].encode("utf-8"))
         monkeypatch.undo()
 
         with pytest.raises(StateRecoveryError, match="identity changed"):
@@ -467,6 +488,27 @@ class TestRecoverableGenerationCommits:
                 pass
         assert state_file.read_bytes() == original
 
+    def test_state_replace_with_open_reader(self, tmp_path):
+        path = tmp_path / "state.json"
+        state = GeneratorState(str(path))
+        state.initialize("before")
+        state.save()
+        original = path.read_bytes()
+        state.initialize("after")
+        with path.open("rb") as reader:
+            if sys.platform == "win32":
+                # A standard Windows reader does not share delete access.
+                with pytest.raises(PermissionError):
+                    state.save()
+                assert path.read_bytes() == original
+                assert not list(tmp_path.glob(".state.json.*.tmp"))
+            else:
+                state.save()
+            assert reader.read() == original
+        if sys.platform == "win32":
+            state.save()
+        assert json.loads(path.read_bytes())["model_identifier"] == "after"
+
     def test_atomic_state_replace_preserves_old_file_on_replace_failure(self, tmp_path, monkeypatch):
         state_file = tmp_path / "state.json"
         state = GeneratorState(str(state_file))
@@ -483,6 +525,57 @@ class TestRecoverableGenerationCommits:
             state.save()
         assert state_file.read_bytes() == original
         assert not list(tmp_path.glob(".state.json.*.tmp"))
+
+    @pytest.mark.parametrize("published", [False, True])
+    def test_killed_writer_recovers_pending_commit(self, tmp_path, published):
+        state_file = tmp_path / "state.json"
+        output = OutputManager(str(tmp_path / "output"))
+        state = GeneratorState(str(state_file))
+        case = _make_case()
+        target = output.output_dir / case.filename
+        ctx = multiprocessing.get_context("spawn")
+        ready = ctx.Event()
+        child = ctx.Process(
+            target=_hold_pending_commit,
+            args=(state_file, output.output_dir, published, ready),
+        )
+        child.start()
+        try:
+            assert ready.wait(15)
+            pending = json.loads(state_file.read_bytes())["pending_case"]
+            stage = output.output_dir / pending["stage_file"]
+            assert target.exists() == published
+            if published:
+                assert target.samefile(stage)
+            with pytest.raises(WriterLockError):
+                state.save()
+            with pytest.raises(WriterLockError):
+                output.write_case("other.md", "contender")
+        finally:
+            child.kill()
+            child.join(10)
+        assert child.exitcode not in (None, 0)
+        with state.writer(output):
+            assert state.case_count == 1
+            assert state.active_run["completed"] == [case.filename]
+            assert state.active_run["status"] == "stopped"
+            assert not stage.exists()
+            assert target.read_bytes() == case.markdown_content.encode("utf-8")
+            assert "pending_case" not in json.loads(state_file.read_bytes())
+
+    def test_same_process_contention_releases_partial_pair(self, tmp_path):
+        first = GeneratorState(str(tmp_path / "first.json"))
+        second = GeneratorState(str(tmp_path / "second.json"))
+        output = tmp_path / "output"
+        with first.writer(output):
+            with pytest.raises(WriterLockError):
+                GeneratorState(str(first.state_file)).save()
+            with pytest.raises(WriterLockError):
+                with second.writer(output):
+                    pytest.fail("competing output writer admitted")
+            second.save()
+        with second.writer(output):
+            assert second.case_count == 0
 
     def test_subprocess_writer_lock_is_nonblocking_and_released_on_process_exit(self, tmp_path):
         state_file = tmp_path / "state.json"
@@ -507,6 +600,7 @@ class TestRecoverableGenerationCommits:
                     capture_output=True,
                     text=True,
                     check=False,
+                    timeout=10,
                 )
                 assert result.returncode == 0, result.stderr
                 assert "busy" in result.stdout
