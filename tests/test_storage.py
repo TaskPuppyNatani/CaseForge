@@ -287,6 +287,46 @@ class TestOutputManager:
 
 
 class TestRecoverableGenerationCommits:
+    def test_discovery_checks_ownership_and_pending_without_publishing(self, tmp_path, monkeypatch):
+        state = GeneratorState(str(tmp_path / "state.json"))
+        scan = GeneratorState(str(state.state_file))
+        output = OutputManager(str(tmp_path / "output"))
+        case = _make_case()
+        config = _run_config()
+
+        def interrupted(*args):
+            raise OSError("interrupted after journaling")
+
+        with state.writer(output):
+            # An owner may hold both locks before its first run hits disk.
+            with pytest.raises(WriterLockError):
+                scan.inspect_incomplete_runs(output, config, case.model_identifier)
+            state.initialize(case.model_identifier)
+            run = state.begin_run(config, 2)
+            with monkeypatch.context() as fault:
+                fault.setattr(state, "_publish_pending_case", interrupted)
+                with pytest.raises(OSError, match="interrupted"):
+                    state.commit_case(case, output)
+            with pytest.raises(WriterLockError):
+                scan.inspect_incomplete_runs(output, config, case.model_identifier)
+
+        original = state.state_file.read_bytes()
+        missing = OutputManager(str(tmp_path / "missing"))
+        with pytest.raises(StateRecoveryError, match="original output folder"):
+            scan.inspect_incomplete_runs(missing, config, case.model_identifier)
+        assert not missing.output_dir.exists()
+        rows = scan.inspect_incomplete_runs(output, config, case.model_identifier)
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["run_id"] == run["run_id"]
+        assert row["completed"] == 0 and row["total"] == 2
+        assert row["interrupted"] and row["pending"] and not row["incompatibility"]
+        assert state.state_file.read_bytes() == original
+        assert not (output.output_dir / case.filename).exists()
+        with scan.writer(output):
+            assert scan.active_run["completed"] == [case.filename]
+            assert (output.output_dir / case.filename).read_text() == case.markdown_content
+
     def test_direct_output_write_rejects_concurrent_generation_writer(self, tmp_path):
         state = GeneratorState(str(tmp_path / "state.json"))
         output = OutputManager(str(tmp_path / "output"))

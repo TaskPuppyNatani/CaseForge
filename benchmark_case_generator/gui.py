@@ -6,6 +6,7 @@ from threading import Event
 from pathlib import Path
 from datetime import datetime
 from typing import Optional
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from PySide6.QtWidgets import (
@@ -17,13 +18,13 @@ from PySide6.QtWidgets import (
     QHeaderView, QAbstractItemView, QMenu, QStatusBar,
     QFrame, QScrollArea, QSizePolicy
 )
-from PySide6.QtCore import Qt, QThread, Signal, QObject, QSize
+from PySide6.QtCore import Qt, QThread, Signal, QObject, QSize, QTimer
 from PySide6.QtGui import QFont, QIcon, QAction, QPixmap
 
 from benchmark_case_generator import __version__
 from benchmark_case_generator.client import ClientConfig, ModelClient
 from benchmark_case_generator.diversity import DiversityTracker
-from benchmark_case_generator.storage import GeneratorState, OutputManager, StateRecoveryError
+from benchmark_case_generator.storage import GeneratorState, OutputManager, StateRecoveryError, WriterLockError
 from benchmark_case_generator.lifecycle import GenerationControl, GenerationCancelled
 from benchmark_case_generator.generation import (
     CaseGenerator,
@@ -58,11 +59,50 @@ from benchmark_case_generator.theme import (
 )
 
 
+def _case_generator(client, output_dir, state_file, languages, difficulties,
+                    conclusion_distribution, max_retries, control=None):
+    return CaseGenerator(
+        client=client, diversity_tracker=DiversityTracker(),
+        output_manager=OutputManager(output_dir), state=GeneratorState(state_file),
+        conclusion_distribution=conclusion_distribution, max_retries=max_retries,
+        languages=languages or LANGUAGES, difficulties=difficulties, control=control,
+    )
+
+
+class ResumeDiscovery(QThread):
+    """Inspect a snapshot under the writer locks without running recovery."""
+
+    def __init__(self, generation_options):
+        super().__init__()
+        self.options = generation_options
+        self.runs = []
+        self.error = ""
+
+    def run(self):
+        try:
+            options = dict(self.options)
+            config = options.pop("client_config")
+            self.runs = _case_generator(SimpleNamespace(config=config), **options).discover_runs()
+        except WriterLockError:
+            self.error = "Another writer owns this state or output folder. Refresh after it exits."
+        except StateRecoveryError as error:
+            # Storage errors are actionable. Mask any current key even if an
+            # externally-created filename contains it.
+            self.error = str(error)
+            if config.api_key:
+                self.error = self.error.replace(config.api_key, "[redacted]")
+        except ValueError:
+            self.error = "Check the endpoint and generation settings, then refresh saved batches."
+        except (OSError, RuntimeError):
+            self.error = "Unable to check the selected state and output folder. Check access and refresh."
+
+
 class GenerationWorker(QThread):
     """Background worker for case generation."""
     
     progress = Signal(int, int, str)  # current, total, status
     case_generated = Signal(object)  # GeneratedCase
+    cases_restored = Signal(list)  # committed history after locked recovery
     generation_complete = Signal(list)  # list of GeneratedCase
     generation_stopped = Signal()
     error_occurred = Signal(str)
@@ -77,6 +117,7 @@ class GenerationWorker(QThread):
         difficulties: list[Difficulty],
         conclusion_distribution: dict[ExpectedConclusion, float],
         max_retries: int,
+        resume_run_id: Optional[str] = None,
     ):
         super().__init__()
         self.client_config = client_config
@@ -87,6 +128,7 @@ class GenerationWorker(QThread):
         self.difficulties = difficulties
         self.conclusion_distribution = conclusion_distribution
         self.max_retries = max_retries
+        self.resume_run_id = resume_run_id
         self.control = GenerationControl()
     
     def run(self):
@@ -94,7 +136,6 @@ class GenerationWorker(QThread):
             client = ModelClient(self.client_config)
             client.cancel_requested = lambda: self.control.stop_requested
 
-            state = GeneratorState(self.state_file)
             def check_connection():
                 self.control.admit_request()
                 healthy = client.check_health()
@@ -102,34 +143,16 @@ class GenerationWorker(QThread):
                 if not healthy:
                     raise RuntimeError("Model endpoint is not reachable")
             
-            output = OutputManager(self.output_dir)
-            tracker = DiversityTracker()
-            
-            generator = CaseGenerator(
-                client=client,
-                diversity_tracker=tracker,
-                output_manager=output,
-                state=state,
-                conclusion_distribution=self.conclusion_distribution,
-                max_retries=self.max_retries,
-                languages=self.languages if self.languages else LANGUAGES,
-                difficulties=self.difficulties,
-                control=self.control,
+            generator = _case_generator(
+                client, self.output_dir, self.state_file, self.languages,
+                self.difficulties, self.conclusion_distribution, self.max_retries, self.control,
             )
-            run_config = {
-                "base_url": self.client_config.base_url,
-                "model": self.client_config.model,
-                "temperature": self.client_config.temperature,
-                "max_tokens": self.client_config.max_tokens,
-                "max_retries": self.max_retries,
-                "languages": list(self.languages or LANGUAGES),
-                "difficulties": [difficulty.value for difficulty in self.difficulties],
-                "conclusion_distribution": {k.value: v for k, v in self.conclusion_distribution.items()},
-            }
+
             generated = generator.generate_cases(
-                self.count, run_config=run_config,
+                self.count, resume=self.resume_run_id is not None, resume_run_id=self.resume_run_id,
                 on_case=self.case_generated.emit, on_progress=self.progress.emit,
                 before_generation=check_connection,
+                on_restored=self.cases_restored.emit if self.resume_run_id is not None else None,
             )
             self.generation_complete.emit(generated)
         except GenerationCancelled:
@@ -316,6 +339,13 @@ class CaseForgeWindow(QMainWindow):
         self._closing = False
         self._generation_state = "idle"
         self._state_unreadable = False
+        self._resume_scan = None
+        self._resume_revision = 0
+        self._resume_runs = {}
+        self._resume_timer = QTimer(self)
+        self._resume_timer.setSingleShot(True)
+        self._resume_timer.setInterval(120)
+        self._resume_timer.timeout.connect(self._refresh_resume_runs)
         self._frozen_evaluation_pack: Optional[EvaluationPack] = None
         
         # Load settings
@@ -327,6 +357,8 @@ class CaseForgeWindow(QMainWindow):
         
         # Load existing cases
         self._load_existing_cases()
+        self._watch_resume_settings()
+        self._schedule_resume_refresh()
     
     def _load_settings(self):
         """Load saved settings."""
@@ -411,7 +443,7 @@ class CaseForgeWindow(QMainWindow):
         layout.addWidget(self._create_builtin_packs_group())
         
         # Generate button
-        self.generate_btn = QPushButton("Generate Cases")
+        self.generate_btn = QPushButton("Start New Batch")
         self.generate_btn.clicked.connect(self._start_generation)
         self.generate_btn.setMinimumHeight(50)
         self.generate_btn.setStyleSheet(f"""
@@ -430,13 +462,34 @@ class CaseForgeWindow(QMainWindow):
             }}
         """)
         layout.addWidget(self.generate_btn)
+
+        resume_row = QHBoxLayout()
+        self.resume_combo = QComboBox()
+        self.resume_combo.setAccessibleName("Saved generation batch")
+        self.resume_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.resume_combo.currentIndexChanged.connect(self._update_resume_control)
+        resume_row.addWidget(self.resume_combo, 1)
+        self.resume_btn = QPushButton("Resume Batch")
+        self.resume_btn.setEnabled(False)
+        self.resume_btn.clicked.connect(self._resume_generation)
+        resume_row.addWidget(self.resume_btn)
+        self.refresh_resume_btn = QPushButton("Refresh Batches")
+        self.refresh_resume_btn.clicked.connect(self._refresh_resume_runs)
+        resume_row.addWidget(self.refresh_resume_btn)
+        layout.addLayout(resume_row)
+        self.resume_status = QLabel()
+        self.resume_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.resume_status.setWordWrap(True)
+        layout.addWidget(self.resume_status)
         
         # Progress section
         self.progress_group = QGroupBox("Generation Progress")
         progress_layout = QVBoxLayout(self.progress_group)
         
         self.progress_bar = QProgressBar()
+        self.progress_bar.setValue(0)
         self.progress_bar.setTextVisible(True)
+        self.progress_bar.setFormat("%v / %m committed")
         progress_layout.addWidget(self.progress_bar)
         
         self.status_label = QLabel("Ready")
@@ -993,10 +1046,130 @@ class CaseForgeWindow(QMainWindow):
         # Store case reference
         item = self.cases_table.item(row, 0)
         item.setData(Qt.UserRole, case)
+
+    def _generation_options(self):
+        return dict(
+            client_config=self._get_client_config(),
+            output_dir=str(resolve_user_path(self.output_dir_input.text().strip() or default_output_dir())),
+            state_file=str(resolve_user_path(self._settings.get("state_file", default_state_file()))),
+            languages=self._get_languages(),
+            difficulties=self._get_difficulties(),
+            conclusion_distribution=self._get_conclusion_distribution(),
+            max_retries=self.retries_spin.value(),
+        )
+
+    def _watch_resume_settings(self):
+        for field in (self.base_url_input, self.model_input, self.output_dir_input):
+            field.textChanged.connect(self._schedule_resume_refresh)
+        self.language_list.itemSelectionChanged.connect(self._schedule_resume_refresh)
+        for box in (self.diff_easy_cb, self.diff_medium_cb, self.diff_hard_cb):
+            box.toggled.connect(self._schedule_resume_refresh)
+        for spin in (self.retries_spin, self.bug_ratio_spin, self.correct_ratio_spin,
+                     self.unsupported_ratio_spin, self.needs_context_ratio_spin,
+                     self.intentional_ratio_spin):
+            spin.valueChanged.connect(self._schedule_resume_refresh)
+
+    def _schedule_resume_refresh(self):
+        self._resume_revision += 1
+        self.resume_btn.setEnabled(False)
+        self.resume_status.setText("Checking saved batches…" if self._worker is None else
+                                   "Saved batches are available to check after generation stops.")
+        if self._worker is None and not self._closing:
+            self._resume_timer.start()
+
+    def _refresh_resume_runs(self):
+        if self._worker is not None or self._resume_scan is not None or self._closing:
+            return
+        self._resume_timer.stop()
+        self.resume_btn.setEnabled(False)
+        try:
+            options = self._generation_options()
+        except ValueError:
+            self._resume_runs.clear()
+            self.resume_combo.clear()
+            self.resume_status.setText("Correct the generation settings to check compatibility.")
+            return
+        self.resume_status.setText("Checking saved batches…")
+        scan = ResumeDiscovery(options)
+        self._resume_scan = scan
+        self._scan_revision = self._resume_revision
+        self.generate_btn.setEnabled(False)
+        self.refresh_resume_btn.setEnabled(False)
+        scan.finished.connect(self._on_resume_scan_finished)
+        scan.start()
+
+    def _on_resume_scan_finished(self):
+        scan = self.sender()
+        if scan is not self._resume_scan:
+            return
+        self._resume_scan = None
+        if self._closing:
+            self._finish_close_if_ready()
+            return
+        self.generate_btn.setEnabled(self._worker is None and not self._state_unreadable)
+        self.refresh_resume_btn.setEnabled(True)
+        if self._scan_revision != self._resume_revision:
+            self._resume_timer.start()
+            return
+        selected = self.resume_combo.currentData()
+        self._resume_runs = {run["run_id"]: run for run in scan.runs}
+        self.resume_combo.blockSignals(True)
+        self.resume_combo.clear()
+        self.resume_combo.addItem("Select a saved batch", None)
+        compatible = []
+        key = scan.options["client_config"].api_key
+        for run in scan.runs:
+            remaining = run["total"] - run["completed"]
+            label = (f'{run["run_id"][:8]} · {run["completed"]}/{run["total"]} committed'
+                     f' · {remaining} left · {run["status"].title()}')
+            if run["interrupted"]:
+                label += " (interrupted)"
+            if run["incompatibility"]:
+                label += " · Settings differ"
+            else:
+                compatible.append(run["run_id"])
+            self.resume_combo.addItem(label.replace(key, "[redacted]") if key else label, run["run_id"])
+        if selected in self._resume_runs:
+            self.resume_combo.setCurrentIndex(self.resume_combo.findData(selected))
+        elif len(compatible) == 1:
+            self.resume_combo.setCurrentIndex(self.resume_combo.findData(compatible[0]))
+        self.resume_combo.blockSignals(False)
+        self._update_resume_control()
+        if scan.error:
+            self.resume_status.setText(scan.error)
+
+    def _update_resume_control(self):
+        run = self._resume_runs.get(self.resume_combo.currentData())
+        ready = self._worker is None and self._resume_scan is None and not self._closing
+        ready = ready and not self._resume_timer.isActive() and not self._state_unreadable
+        self.resume_btn.setEnabled(bool(ready and run and not run["incompatibility"]))
+        if not run:
+            self.resume_status.setText("Select a saved batch." if self._resume_runs else
+                                       "No incomplete batches found.")
+            return
+        details = [f'Run {run["run_id"]}']
+        if run["created_at"]:
+            details.append(str(run["created_at"]))
+        if run["model"]:
+            details.append(f'Model {run["model"]}')
+        if run["pending"]:
+            details.append("A journaled case will be recovered before generation continues.")
+        details.append(run["incompatibility"] or "Compatible with current settings.")
+        message = "\n".join(details)
+        key = self._get_client_config().api_key
+        self.resume_status.setText(message.replace(key, "[redacted]") if key else message)
+
+    def _resume_generation(self):
+        run = self._resume_runs.get(self.resume_combo.currentData())
+        if self.resume_btn.isEnabled() and run and not run["incompatibility"]:
+            self._launch_generation(run)
     
     def _start_generation(self):
         """Start case generation."""
-        if self._worker is not None or self._closing or self._state_unreadable:
+        self._launch_generation()
+
+    def _launch_generation(self, run=None):
+        if self._worker is not None or self._resume_scan is not None or self._closing or self._state_unreadable:
             return
         try:
             endpoint = urlsplit(self.base_url_input.text().strip())
@@ -1005,17 +1178,19 @@ class CaseForgeWindow(QMainWindow):
         except ValueError:
             QMessageBox.warning(self, "Validation Error", "Remove credentials, query, and fragment from the endpoint URL before starting.")
             return
+        try:
+            options = self._generation_options()
+        except ValueError as error:
+            QMessageBox.warning(self, "Validation Error", str(error))
+            return
+
         # Save settings
         self._settings["base_url"] = self.base_url_input.text().strip()
         self._settings["model"] = self.model_input.text().strip()
         self._settings["api_key_env"] = self.api_key_env_input.text().strip()
-        self._settings["output_dir"] = str(
-            resolve_user_path(self.output_dir_input.text().strip() or default_output_dir())
-        )
+        self._settings["output_dir"] = options["output_dir"]
         self.output_dir_input.setText(self._settings["output_dir"])
-        self._settings["state_file"] = str(
-            resolve_user_path(self._settings.get("state_file", default_state_file()))
-        )
+        self._settings["state_file"] = options["state_file"]
         self._settings["count"] = self.count_spin.value()
         self._settings["max_retries"] = self.retries_spin.value()
         self._settings["languages"] = self._get_languages() or []
@@ -1027,34 +1202,17 @@ class CaseForgeWindow(QMainWindow):
         self._settings["conclusion_intentional"] = self.intentional_ratio_spin.value() / 100.0
         self._save_settings()
 
-        try:
-            conclusion_distribution = self._get_conclusion_distribution()
-        except ValueError as error:
-            QMessageBox.warning(self, "Validation Error", str(error))
-            return
-        
-        # Validate
-        if not self._get_difficulties():
-            QMessageBox.warning(self, "Validation Error", "Please select at least one difficulty level.")
-            return
-        
-        # Setup worker
-        config = self._get_client_config()
-        self._current_config = config
-        
+        self._resume_timer.stop()
+        self._current_config = options["client_config"]
+        count = run["total"] if run else self.count_spin.value()
         self._worker = GenerationWorker(
-            client_config=config,
-            output_dir=self.output_dir_input.text(),
-            state_file=self._settings["state_file"],
-            count=self.count_spin.value(),
-            languages=self._get_languages(),
-            difficulties=self._get_difficulties(),
-            conclusion_distribution=conclusion_distribution,
-            max_retries=self.retries_spin.value(),
+            **options, count=count, resume_run_id=run["run_id"] if run else None,
         )
         
         self._worker.progress.connect(self._on_generation_progress)
         self._worker.case_generated.connect(self._on_case_generated)
+        if run:
+            self._worker.cases_restored.connect(self._on_cases_restored)
         self._worker.generation_complete.connect(self._on_generation_complete)
         self._worker.generation_stopped.connect(self._on_generation_stopped)
         self._worker.error_occurred.connect(self._on_generation_error)
@@ -1062,16 +1220,21 @@ class CaseForgeWindow(QMainWindow):
         
         # Update UI
         self.generate_btn.setEnabled(False)
+        self.resume_btn.setEnabled(False)
+        self.resume_combo.setEnabled(False)
+        self.refresh_resume_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
-        self.progress_bar.setValue(0)
-        self.progress_bar.setMaximum(self.count_spin.value())
-        self._generation_state = "generating"
+        self.progress_bar.setMaximum(count)
+        self.progress_bar.setValue(run["completed"] if run else 0)
+        self._generation_state = "resuming" if run else "generating"
+        self.status_label.setText("Resuming saved batch…" if run else "Starting new batch…")
         
         self._worker.start()
     
     def _on_generation_progress(self, current: int, total: int, status: str):
         if self.sender() is not None and self.sender() is not self._worker:
             return
+        self.progress_bar.setMaximum(total)
         self.progress_bar.setValue(current)
         if self._generation_state != "stopping":
             self.status_label.setText(status)
@@ -1082,14 +1245,24 @@ class CaseForgeWindow(QMainWindow):
             return
         self._add_case_to_table(case)
         self._generated_cases.append(case)
+
+    def _on_cases_restored(self, cases):
+        if self.sender() is not self._worker:
+            return
+        displayed = {case.filename for case in self._generated_cases}
+        for case in cases:
+            if case.filename not in displayed:
+                self._add_case_to_table(case)
+                self._generated_cases.append(case)
     
     def _on_generation_complete(self, cases: list):
         if self.sender() is not None and self.sender() is not self._worker:
             return
         self._generation_state = "completed"
         self.cancel_btn.setEnabled(False)
-        self.status_label.setText(f"Generation complete: {len(cases)} cases generated")
-        self.statusBar().showMessage(f"Generated {len(cases)} cases")
+        message = f"Batch complete: {max(0, self.progress_bar.value())} committed"
+        self.status_label.setText(message)
+        self.statusBar().showMessage(message)
         
         if cases and not self._closing:
             QMessageBox.information(
@@ -1126,6 +1299,10 @@ class CaseForgeWindow(QMainWindow):
             self.statusBar().showMessage(message)
         self.generate_btn.setEnabled(not self._closing)
         self.cancel_btn.setEnabled(False)
+        if not self._closing:
+            self.resume_combo.setEnabled(True)
+            self.refresh_resume_btn.setEnabled(True)
+            self._schedule_resume_refresh()
         self._finish_close_if_ready()
     
     def _cancel_generation(self):
@@ -1249,7 +1426,9 @@ class CaseForgeWindow(QMainWindow):
             self._pack_worker,
             self._worker,
             getattr(self, "_tester", None),
+            self._resume_scan,
         ]
+        self._resume_timer.stop()
         active_workers = [
             worker
             for worker in workers
@@ -1259,12 +1438,15 @@ class CaseForgeWindow(QMainWindow):
         ]
 
         if not active_workers:
+            self._closing = True
             event.accept()
             return
         self._closing = True
         self.generate_btn.setEnabled(False)
         self.generate_pack_button.setEnabled(False)
         self.test_connection_btn.setEnabled(False)
+        self.resume_btn.setEnabled(False)
+        self.refresh_resume_btn.setEnabled(False)
         for worker in active_workers:
             stop = getattr(worker, "stop", None)
             if callable(stop):
@@ -1273,7 +1455,7 @@ class CaseForgeWindow(QMainWindow):
 
     def _finish_close_if_ready(self):
         if self._closing and all(worker is None or not worker.isRunning() for worker in (
-            self._worker, self._pack_worker, self._tester,
+            self._worker, self._pack_worker, self._tester, self._resume_scan,
         )):
             self.close()
 

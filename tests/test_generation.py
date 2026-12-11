@@ -938,9 +938,15 @@ def test_process_exit_and_resume_at_publication_boundaries(tmp_path, boundary):
     identity = first.stat().st_ino
     probes = []
     progress = []
+    restored = []
     generator.generate_cases(2, resume=True, before_generation=lambda: probes.append(True),
-                             on_progress=lambda done, *_: progress.append(done))
+                             on_progress=lambda done, *_: progress.append(done),
+                             on_restored=restored.extend)
     assert (progress[0], progress[-1]) == (2 if durable else 1, 2)
+    assert len(restored) == progress[0]
+    assert restored[0].filename == first.name
+    if "pending_case" in before:
+        assert restored[1].to_dict() == before["pending_case"]["case"]
     assert client.plan_call_count == client.case_call_count == int(not durable)
     assert len(probes) == int(not durable)
     assert first.stat().st_ino == identity

@@ -47,6 +47,72 @@ def make_case(index: int) -> GeneratedCase:
     )
 
 
+def wait_for_gui(qapp, predicate, message, timeout_ms=5000):
+    if predicate():
+        return
+    loop = QEventLoop()
+    poll = QTimer()
+    poll.setInterval(10)
+    timeout = QTimer()
+    timeout.setSingleShot(True)
+    timed_out = []
+
+    def check_predicate():
+        if predicate():
+            loop.quit()
+
+    poll.timeout.connect(check_predicate)
+    timeout.timeout.connect(lambda: (timed_out.append(True), loop.quit()))
+    poll.start()
+    timeout.start(timeout_ms)
+    loop.exec()
+    poll.stop()
+    timeout.stop()
+    qapp.processEvents()
+    assert not timed_out and predicate(), message
+
+
+def seed_incomplete_batches(window, batch_specs):
+    """Create incomplete real storage records using this window's run config."""
+    config = window._get_client_config()
+    generator = gui._case_generator(
+        SimpleNamespace(config=config),
+        output_dir=window.output_dir_input.text(),
+        state_file=window._settings["state_file"],
+        languages=window._get_languages(),
+        difficulties=window._get_difficulties(),
+        conclusion_distribution=window._get_conclusion_distribution(),
+        max_retries=window.retries_spin.value(),
+    )
+    run_config = generator._effective_run_config(None)
+    state = GeneratorState(str(window._settings["state_file"]))
+    output = OutputManager(window.output_dir_input.text())
+    run_ids = []
+    with state.writer(output):
+        state.initialize(config.model)
+        for total, cases, status in batch_specs:
+            run = state.begin_run(run_config, count=total)
+            for case in cases:
+                case.model_identifier = config.model
+                state.commit_case(case, output)
+            state.set_run_status(status)
+            run_ids.append(run["run_id"])
+    return run_ids
+
+
+def wait_for_resume_run(window, qapp, run_id):
+    window._refresh_resume_runs()
+    wait_for_gui(
+        qapp,
+        lambda: (
+            window._resume_scan is None
+            and not window._resume_timer.isActive()
+            and window.resume_combo.findData(run_id) >= 0
+        ),
+        f"saved batch {run_id} was not discovered",
+    )
+
+
 @pytest.fixture
 def window(qapp, monkeypatch, tmp_path):
     settings_path = tmp_path / "settings.json"
@@ -340,6 +406,251 @@ def test_generation_worker_allows_same_model_resume_and_generation(tmp_path, mon
     restored_state = GeneratorState(str(state_file))
     assert len(restored_state.load()) == 1
     assert restored_state.model_identifier == "model-a"
+
+
+@pytest.mark.parametrize("stop_during_resume", [False, True])
+def test_gui_resumes_selected_older_batch_from_its_committed_progress(
+    window, qapp, monkeypatch, stop_during_resume
+):
+    window.diff_easy_cb.setChecked(False)
+    window.diff_hard_cb.setChecked(False)
+    for index in range(window.language_list.count()):
+        item = window.language_list.item(index)
+        item.setSelected(item.text() == "Python")
+    for spin in (window.correct_ratio_spin, window.unsupported_ratio_spin,
+                 window.needs_context_ratio_spin, window.intentional_ratio_spin):
+        spin.setValue(0)
+    window._settings.update(
+        difficulties=["medium"], languages=["Python"], conclusion_correct=0, conclusion_unsupported=0,
+        conclusion_needs_context=0, conclusion_intentional=0,
+    )
+    window._save_settings()
+    window._resume_timer.stop()
+    original_case = make_case(91)
+    original_case.filename = "001_original_committed_case.md"
+    original_case.markdown_content = "# Original committed case\n\nKeep this content."
+    older_run_id, newer_run_id = seed_incomplete_batches(
+        window, [(2, [original_case], "failed" if stop_during_resume else "stopped"),
+                 (1, [], "stopped")]
+    )
+    state_file = Path(window._settings["state_file"])
+    window.close()
+
+    reopened = gui.CaseForgeWindow()
+    provider_blocked = threading.Event()
+    release_provider = threading.Event()
+    provider_calls = []
+    health_calls = []
+    errors = []
+
+    class BlockingProvider:
+        def __init__(self, config):
+            self.config = config
+
+        def check_health(self):
+            health_calls.append(True)
+            return True
+
+        def chat_completion(self, messages, **kwargs):
+            user_content = messages[-1]["content"]
+            if "case plan as JSON" in user_content:
+                provider_calls.append("plan")
+                provider_blocked.set()
+                if not release_provider.wait(10):
+                    raise RuntimeError("test provider was not released")
+                content = json.dumps({
+                    "title": "Resumed Batch Case",
+                    "language": "Python",
+                    "technical_domain": "validation",
+                    "primary_concept": "resumed selected batch",
+                    "failure_mechanism": "test mechanism",
+                    "expected_conclusion": "BUG",
+                    "difficulty": "medium",
+                    "code_shape": "function",
+                    "semantic_signature": "resumed-batch-signature",
+                    "case_summary": "tests resuming the selected batch",
+                })
+            else:
+                provider_calls.append("content")
+                content = (
+                    "# Resumed Batch Case\n\n"
+                    "Unique content produced for the missing saved slot.\n\n"
+                    "```python\nprint('resumed')\n```"
+                )
+            return {"choices": [{"message": {"content": content}}]}
+
+        def extract_content(self, response):
+            return response["choices"][0]["message"]["content"]
+
+    monkeypatch.setattr(gui, "ModelClient", BlockingProvider)
+    monkeypatch.setattr(gui.QMessageBox, "information", lambda *args: None)
+    monkeypatch.setattr(gui.QMessageBox, "critical", lambda *args: errors.append(args[-1]))
+    try:
+        wait_for_resume_run(reopened, qapp, older_run_id)
+
+        # Two compatible batches require an explicit choice; the older row
+        # already has one committed slot and is the one resumed below.
+        assert reopened.resume_combo.currentData() is None
+        assert not reopened.resume_btn.isEnabled()
+        older_index = reopened.resume_combo.findData(older_run_id)
+        assert older_index >= 0
+        reopened.resume_combo.setCurrentIndex(older_index)
+        assert reopened.resume_btn.isEnabled()
+        assert reopened.progress_bar.value() == 0
+
+        reopened.resume_btn.click()
+        worker = reopened._worker
+        assert worker is not None
+        assert worker.resume_run_id == older_run_id
+        assert worker.count == 2
+        assert not reopened.resume_btn.isEnabled()
+        assert not reopened.resume_combo.isEnabled()
+
+        wait_for_gui(
+            qapp,
+            lambda: provider_blocked.is_set() and reopened.progress_bar.value() == 1,
+            "resume did not restore the first batch's committed progress",
+        )
+        assert reopened.progress_bar.maximum() == 2
+        assert not reopened.resume_btn.isEnabled()
+        assert reopened.resume_status.text().find(older_run_id) >= 0
+        reopened._resume_generation()
+        assert reopened._worker is worker
+
+        if stop_during_resume:
+            reopened.cancel_btn.click()
+            assert reopened._generation_state == "stopping"
+            assert not reopened.resume_btn.isEnabled()
+
+        release_provider.set()
+        wait_for_gui(
+            qapp,
+            lambda: reopened._worker is None
+            and reopened._resume_scan is None
+            and not reopened._resume_timer.isActive()
+            and reopened.resume_combo.findData(newer_run_id) >= 0,
+            "resumed worker or follow-up batch discovery did not finish",
+        )
+
+        assert health_calls == [True]
+        assert not errors
+        if stop_during_resume:
+            assert provider_calls == ["plan"]
+            assert reopened._generation_state == "stopped"
+            assert reopened.progress_bar.value() == 1
+            assert reopened.resume_btn.isEnabled()
+            persisted = GeneratorState(str(state_file))
+            assert len(persisted.load()) == 1
+            assert persisted.active_run["status"] == "stopped"
+            return
+        assert provider_calls == ["plan", "content"]
+        assert reopened.progress_bar.value() == 2
+        assert reopened.progress_bar.maximum() == 2
+        assert reopened.status_label.text() == "Batch complete: 2 committed"
+        assert reopened.resume_combo.findData(older_run_id) == -1
+        assert [case.filename for case in reopened._generated_cases] == [
+            original_case.filename,
+            "002_resumed_batch_case.md",
+        ]
+
+        persisted = GeneratorState(str(state_file))
+        cases = persisted.load()
+        assert len(cases) == 2
+        assert cases[0].filename == original_case.filename
+        payload = json.loads(state_file.read_text(encoding="utf-8"))
+        runs = {run["run_id"]: run for run in payload["generation_runs"]}
+        assert runs[older_run_id]["status"] == "completed"
+        assert runs[older_run_id]["completed"] == [
+            original_case.filename,
+            "002_resumed_batch_case.md",
+        ]
+        assert runs[newer_run_id]["status"] == "stopped"
+        assert runs[newer_run_id]["completed"] == []
+        directory = Path(reopened.output_dir_input.text())
+        assert (directory / original_case.filename).read_text(encoding="utf-8") == original_case.markdown_content
+        resumed_content = (directory / "002_resumed_batch_case.md").read_text(
+            encoding="utf-8"
+        )
+        assert "Unique content produced for the missing saved slot." in resumed_content
+    finally:
+        release_provider.set()
+        active_worker = reopened._worker
+        if active_worker is not None:
+            active_worker.wait(5000)
+            qapp.processEvents()
+        active_scan = reopened._resume_scan
+        if active_scan is not None:
+            active_scan.wait(5000)
+            qapp.processEvents()
+        reopened.close()
+        reopened.deleteLater()
+        qapp.processEvents()
+
+
+def test_gui_disables_incompatible_resume_and_keeps_credentials_private(
+    window, qapp, monkeypatch
+):
+    window._resume_timer.stop()
+    (run_id,) = seed_incomplete_batches(window, [(2, [], "stopped")])
+    state_file = Path(window._settings["state_file"])
+    window.close()
+
+    reopened = gui.CaseForgeWindow()
+    provider_calls = []
+
+    class UnexpectedProvider:
+        def __init__(self, config):
+            provider_calls.append(config)
+
+    monkeypatch.setattr(gui, "ModelClient", UnexpectedProvider)
+    try:
+        reopened._resume_timer.stop()
+        secret = "private-resume-key-987"
+        reopened.api_key_input.setText(secret)
+        reopened.model_input.setText("different-model")
+        wait_for_resume_run(reopened, qapp, run_id)
+
+        row = reopened.resume_combo.findData(run_id)
+        assert row >= 0
+        reopened.resume_combo.setCurrentIndex(row)
+        assert not reopened.resume_btn.isEnabled()
+        assert "Select the original model." in reopened.resume_status.text()
+        assert secret not in reopened.resume_status.text()
+
+        reopened.resume_btn.click()
+
+        assert reopened._worker is None
+        assert provider_calls == []
+        assert secret not in state_file.read_text(encoding="utf-8")
+        settings_file = gui.settings_file()
+        if settings_file.exists():
+            assert secret not in settings_file.read_text(encoding="utf-8")
+
+        reopened.model_input.setText(window.model_input.text())
+        wait_for_resume_run(reopened, qapp, run_id)
+        assert reopened.resume_btn.isEnabled()
+        assert secret not in reopened.resume_status.text()
+    finally:
+        active_scan = reopened._resume_scan
+        if active_scan is not None:
+            active_scan.wait(5000)
+            qapp.processEvents()
+        reopened.close()
+        reopened.deleteLater()
+        qapp.processEvents()
+
+
+def test_gui_legacy_cases_have_no_resume_batch(window, qapp):
+    state = GeneratorState(window._settings["state_file"])
+    case = make_case(1)
+    state.initialize(case.model_identifier)
+    state.add_case(case)
+    state.save()
+    window._refresh_resume_runs()
+    wait_for_gui(qapp, lambda: window._resume_scan is None, "legacy scan did not finish")
+    assert window.resume_combo.count() == 1
+    assert not window.resume_btn.isEnabled()
+    assert window.generate_btn.isEnabled()
 
 
 def test_builtin_pack_generate_starts_provider_worker_and_disables_export(

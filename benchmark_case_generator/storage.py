@@ -129,11 +129,12 @@ def _atomic_json_replace(path: Path, data: dict) -> None:
 
 
 @contextmanager
-def _lock_file(path: Path) -> Iterator[None]:
+def _lock_file(path: Path, *, create_parent=True) -> Iterator[None]:
     """Own a stable sidecar via an independent, non-inheritable descriptor."""
     if os.name != "nt" and fcntl is None:
         raise OSError("Generation requires Windows byte locks or POSIX flock support.")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if create_parent:
+        path.parent.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         try:
@@ -333,21 +334,24 @@ class GeneratorState:
         self._loaded = True
 
     @contextmanager
-    def writer(self, output: "OutputManager | str | Path") -> Iterator["GeneratorState"]:
-        """Own and recover the state/output pair for one generation session."""
+    def _locked_output(self, output_manager, *, create_dirs=True):
         if self._writer_output is not None:
             raise RuntimeError("Generation writer context is not reentrant")
-        output_manager = output if isinstance(output, OutputManager) else OutputManager(str(output))
         output_dir = output_manager.output_dir
-        output_dir.mkdir(parents=True, exist_ok=True)
-        self.state_file.parent.mkdir(parents=True, exist_ok=True)
         lock_paths = {
             output_dir / ".caseforge.lock",
             self.state_file.with_name(f".{self.state_file.name}.caseforge.lock"),
         }
         with contextlib.ExitStack() as locks:
             for lock_path in sorted(lock_paths, key=lambda item: str(item.resolve())):
-                locks.enter_context(_lock_file(lock_path))
+                locks.enter_context(_lock_file(lock_path, create_parent=create_dirs))
+            yield
+
+    @contextmanager
+    def writer(self, output: "OutputManager | str | Path") -> Iterator["GeneratorState"]:
+        """Own and recover the state/output pair for one generation session."""
+        output_manager = output if isinstance(output, OutputManager) else OutputManager(str(output))
+        with self._locked_output(output_manager):
             self._writer_output = output_manager
             try:
                 self.load()
@@ -385,6 +389,44 @@ class GeneratorState:
             if run.get("run_id") == run_id:
                 return dict(run, completed=list(run["completed"]))
         return None
+
+    def inspect_incomplete_runs(self, output, config, model):
+        """Check recovery and compatibility without publishing or saving state."""
+        if not output.output_dir.is_dir():
+            self.load()
+            if self._data.get("pending_case") or any(
+                run["status"] != "completed" for run in self._data.get("generation_runs", [])
+            ):
+                raise StateRecoveryError("Select the original output folder to check saved batches.")
+            return []
+        if not self.state_file.parent.is_dir():
+            return []
+        with self._locked_output(output, create_dirs=False):
+            self.load()
+            self._recover_pending_case(output, inspect_only=True)
+            fingerprint = _secret_free_fingerprint_config(config)
+            pending = self._data.get("pending_case") or {}
+            summaries = []
+            for run in self._data.get("generation_runs", []):
+                completed = len(run["completed"])
+                if run["status"] == "completed":
+                    continue
+                recover_pending = run["run_id"] == pending.get("run_id")
+                if completed == run["total"] and not recover_pending:
+                    continue
+                if self.model_identifier not in (None, model):
+                    reason = "Select the original model."
+                elif run["config_fingerprint"] != fingerprint:
+                    reason = "Match the original endpoint, output folder and generation settings."
+                else:
+                    reason = ""
+                summaries.append(dict(
+                    run_id=run["run_id"], created_at=run.get("created_at"),
+                    total=run["total"], completed=completed, status=run["status"],
+                    interrupted=run["status"] in _LIVE_RUN_STATUSES,
+                    pending=recover_pending, model=self.model_identifier, incompatibility=reason,
+                ))
+            return summaries
 
     def begin_run(self, config: dict, count: int, resume: bool = False, *, run_id: Optional[str] = None) -> dict:
         """Create a run or resume its latest compatible incomplete batch."""
@@ -532,7 +574,7 @@ class GeneratorState:
         self._active_run_mutable()["status"] = status
         self.save()
 
-    def _recover_pending_case(self, output: "OutputManager") -> None:
+    def _recover_pending_case(self, output: "OutputManager", *, inspect_only=False) -> None:
         pending = self._data.get("pending_case")
         if pending is None:
             return
@@ -549,7 +591,8 @@ class GeneratorState:
             markdown = pending["markdown"]
             expected_hash = pending["sha256"]
             case_data = pending["case"]
-            if not isinstance(filename, str) or Path(filename).name != filename:
+            if (not isinstance(filename, str) or Path(filename).name != filename or
+                    any(char in filename for char in ("/", "\\", "\x00"))):
                 raise ValueError("unsafe filename")
             if not filename.lower().endswith(".md") or not isinstance(markdown, str):
                 raise ValueError("invalid output data")
@@ -594,8 +637,8 @@ class GeneratorState:
                 raise StateRecoveryError(
                     "Cannot recover a pending case because its staged file identity changed. Preserve all files and resolve manually."
                 )
-            if target.exists():
-                target_identity = output._file_identity(target)
+            target_identity = output._file_identity(target)
+            if target_identity is not None:
                 if target_identity != expected_stage_identity:
                     raise StateRecoveryError(
                         f"Cannot recover case {filename}: an output already exists without proof that this transaction created it. Preserve both and resolve the conflict manually."
@@ -605,8 +648,15 @@ class GeneratorState:
                         f"Cannot recover case {filename}: the staged output inode has unexpected contents. Preserve all files and resolve manually."
                     )
                 # A crash may have occurred between link and directory sync.
-                _fsync_directory(output.output_dir)
+                if not inspect_only:
+                    _fsync_directory(output.output_dir)
             else:
+                if stage_identity is not None and stage.read_bytes() != markdown.encode("utf-8"):
+                    raise StateRecoveryError(
+                        "Cannot recover a pending case because its staged bytes do not match the private journal. Preserve all files and resolve manually."
+                    )
+                if inspect_only:
+                    return
                 if stage_identity is None:
                     # The journal is present and the output is absent, so its
                     # exact validated bytes can be staged again safely.
@@ -614,11 +664,9 @@ class GeneratorState:
                     pending["stage_device"] = staged["device"]
                     pending["stage_inode"] = staged["inode"]
                     self.save()
-                elif stage.read_bytes() != markdown.encode("utf-8"):
-                    raise StateRecoveryError(
-                        "Cannot recover a pending case because its staged bytes do not match the private journal. Preserve all files and resolve manually."
-                    )
                 self._publish_pending_case(pending, output)
+            if inspect_only:
+                return
             self._finalize_pending_case(pending)
             with contextlib.suppress(OSError):
                 output._remove_stage(pending["stage_file"])

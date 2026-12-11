@@ -175,6 +175,7 @@ class CaseGenerator:
         on_case=None,
         on_progress=None,
         before_generation=None,
+        on_restored=None,
     ) -> list[GeneratedCase]:
         """Generate cases, durably committing each accepted non-dry-run case.
 
@@ -211,6 +212,8 @@ class CaseGenerator:
 
             effective_config = self._effective_run_config(run_config)
             run = self.state.begin_run(effective_config, count, resume=resume, run_id=resume_run_id)
+            if on_restored is not None:
+                on_restored(existing_cases)
             completed = run.get("completed", [])
             if not isinstance(completed, list) or len(completed) > count:
                 raise ValueError("Generation run contains invalid completed-case metadata")
@@ -222,14 +225,14 @@ class CaseGenerator:
 
             try:
                 self.state.set_run_status("resuming" if resume else "generating")
-                if before_generation is not None:
-                    before_generation()
                 if on_progress:
                     on_progress(
                         committed,
                         count,
                         "Resuming generation" if resume else "Generating cases",
                     )
+                if before_generation is not None:
+                    before_generation()
 
                 while committed < count:
                     self.control.check()
@@ -285,6 +288,12 @@ class CaseGenerator:
                 if self.state.active_run["status"] != "completed":
                     self.state.set_run_status("failed")
                 raise
+
+    def discover_runs(self):
+        """Find saved batches compatible with this generation configuration."""
+        return self.state.inspect_incomplete_runs(
+            self.output, self._effective_run_config(None), self.client.config.model,
+        )
 
     def _effective_run_config(self, supplied: Optional[dict]) -> dict:
         """Build non-secret, request-relevant compatibility metadata."""
