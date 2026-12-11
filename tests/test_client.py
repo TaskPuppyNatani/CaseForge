@@ -3,8 +3,212 @@
 import pytest
 from unittest.mock import Mock, patch, MagicMock
 import json
+import multiprocessing
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from benchmark_case_generator.client import ClientConfig, ModelClient
+import requests
+
+from benchmark_case_generator.client import ClientConfig, ModelClient, TransportCleanupError, _reap_request
+from benchmark_case_generator.lifecycle import GenerationCancelled
+
+
+@pytest.fixture
+def provider(monkeypatch):
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    entered = threading.Event()
+    disconnected = threading.Event()
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def handle(self):
+            self.request.settimeout(6)
+            if self.server.phase == "tls":
+                self.request.recv(1)
+                self.wait_for_disconnect()
+            else:
+                super().handle()
+
+        def wait_for_disconnect(self):
+            entered.set()
+            try:
+                while self.request.recv(65536):
+                    pass
+            except ConnectionResetError:
+                pass
+            disconnected.set()
+
+        def do_POST(self):
+            if self.server.phase == "upload":
+                entered.set()
+                if not self.server.drain.wait(6):
+                    return
+                self.wait_for_disconnect()
+                return
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            calls.append((self.path, data, self.headers.get("Authorization") == "Bearer synthetic"))
+            if self.server.phase == "headers" or (self.server.phase == "plan" and len(calls) > 1):
+                self.wait_for_disconnect()
+                return
+            body = b'{"choices":[{"message":{"content":"ok"}}]}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.server.phase == "body":
+                self.wfile.write(body[:8])
+                self.wait_for_disconnect()
+            else:
+                self.wfile.write(body)
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.phase = "normal"
+        server.drain = threading.Event()
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,))
+        thread.start()
+        try:
+            yield server, entered, disconnected, calls
+        finally:
+            server.drain.set()
+            server.shutdown()
+            thread.join(2)
+            assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("phase", ["headers", "body", "tls", "upload"])
+def test_stop_disconnects_owned_post(provider, phase):
+    server, entered, disconnected, calls = provider
+    server.phase = phase
+    url = f"http://127.0.0.1:{server.server_port}/custom/v1"
+    config = ClientConfig(base_url=url.replace("http:", "https:") if phase == "tls" else url,
+                          api_key="synthetic", timeout=10)
+    client = ModelClient(config)
+    stop = threading.Event()
+    outcomes = []
+    children = set(multiprocessing.active_children())
+    messages = [{"role": "user", "content": "x" * (12_000_000 if phase == "upload" else 1)}]
+
+    def run():
+        try:
+            client.chat_completion(messages, cancel_requested=stop.is_set)
+        except Exception as exc:
+            outcomes.append(type(exc))
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        assert entered.wait(10)
+        start = time.monotonic()
+        stop.set()
+        worker.join(3)
+        elapsed = time.monotonic() - start
+        print(f"{phase} Stop to local worker exit: {elapsed * 1000:.2f} ms")
+        assert not worker.is_alive()
+        assert outcomes == [GenerationCancelled]
+        assert not set(multiprocessing.active_children()) - children
+    finally:
+        stop.set()
+        server.drain.set()
+        worker.join(4)
+    assert disconnected.wait(4)
+    server.phase = "normal"
+    config.base_url = url
+    next_client = ModelClient(config)
+    result = next_client.chat_completion([], response_format={"type": "json_object"},
+                                         cancel_requested=lambda: False)
+    assert next_client.extract_content(result) == "ok"
+    path, payload, authenticated = calls[-1]
+    assert path == "/custom/v1/chat/completions" and authenticated
+    assert payload["response_format"] == {"type": "json_object"}
+    assert payload["model"] == config.model and "stream" not in payload
+
+
+def test_delayed_child_exit_is_reaped_before_close():
+    child = Mock()
+    child.is_alive.side_effect = [True, True, False]
+    _reap_request(child, False)
+    assert child.kill.call_count == child.join.call_count == 2
+    child.close.assert_called_once()
+
+    stuck = Mock()
+    stuck.is_alive.return_value = True
+    with pytest.raises(TransportCleanupError):
+        _reap_request(stuck, False)
+    stuck.close.assert_not_called()
+
+
+def test_stop_during_startup_prevents_post(provider, monkeypatch):
+    server, entered, disconnected, calls = provider
+    client = ModelClient(ClientConfig(base_url=f"http://127.0.0.1:{server.server_port}"))
+    stop = threading.Event()
+    process_type = multiprocessing.get_context("spawn").Process
+    start = process_type.start
+
+    def start_then_stop(process):
+        start(process)
+        stop.set()
+
+    monkeypatch.setattr(process_type, "start", start_then_stop)
+    with pytest.raises(GenerationCancelled):
+        client.chat_completion([], cancel_requested=stop.is_set)
+    assert not calls
+
+
+def test_timeout_disconnects_local_request(provider):
+    server, entered, disconnected, calls = provider
+    server.phase = "headers"
+    client = ModelClient(ClientConfig(base_url=f"http://127.0.0.1:{server.server_port}", timeout=0.5))
+    with pytest.raises(requests.Timeout):
+        client.chat_completion([], cancel_requested=lambda: False)
+    assert entered.is_set() and disconnected.wait(3) and len(calls) == 1
+
+
+@pytest.mark.parametrize("kind", ["plan", "pack", "tester"])
+def test_real_qthread_stop_reaps_transport(qapp, provider, tmp_path, kind):
+    from benchmark_case_generator import gui
+    from benchmark_case_generator.models import Difficulty, ExpectedConclusion
+    from benchmark_case_generator.case_packs import build_contested_claims_pack
+
+    server, entered, disconnected, calls = provider
+    server.phase = "plan" if kind == "plan" else "headers"
+    config = ClientConfig(base_url=f"http://127.0.0.1:{server.server_port}/v1", timeout=10)
+    events = []
+    if kind == "plan":
+        worker = gui.GenerationWorker(config, str(tmp_path / "output"), str(tmp_path / "state.json"),
+                                      2, ["Python"], [Difficulty.MEDIUM], {ExpectedConclusion.BUG: 1}, 3)
+        worker.generation_stopped.connect(lambda: events.append("stopped"))
+    elif kind == "pack":
+        worker = gui.EvaluationPackWorker(config, build_contested_claims_pack(), 3)
+        worker.cancelled.connect(lambda: events.append("stopped"))
+    else:
+        worker = gui.ConnectionTester(config)
+        worker.failure.connect(lambda _: events.append("failed"))
+        worker.success.connect(lambda _: events.append("success"))
+    if kind != "tester":
+        worker.error_occurred.connect(lambda _: events.append("failed"))
+        worker.generation_complete.connect(lambda _: events.append("completed"))
+    worker.start()
+    try:
+        assert entered.wait(10)
+        start = time.monotonic()
+        worker.stop()
+        worker.stop()
+        assert worker.wait(3000)
+        print(f"{kind} Stop to QThread exit: {(time.monotonic()-start)*1000:.2f} ms")
+    finally:
+        worker.stop()
+        worker.wait(12000)
+    qapp.processEvents()
+    assert disconnected.wait(3)
+    assert len(calls) == (2 if kind == "plan" else 1)
+    assert events == ([] if kind == "tester" else ["stopped"])
+    if kind == "plan":
+        state = json.loads((tmp_path / "state.json").read_bytes())
+        assert state["generation_runs"][0]["status"] == "stopped"
+        assert not state["cases"] and not list(tmp_path.rglob("*.md"))
 
 
 class TestClientConfig:

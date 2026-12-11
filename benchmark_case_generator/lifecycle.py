@@ -25,7 +25,7 @@ class GenerationControl:
     started for lifecycle purposes and must unwind or finish safely. Once
     ``request_stop`` returns, neither boundary admits further work.
 
-    This does not interrupt an HTTP request that was admitted before stop.
+    The worker observes stop_requested during admitted HTTP operations.
     """
 
     def __init__(self) -> None:

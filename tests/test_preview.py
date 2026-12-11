@@ -519,6 +519,27 @@ def test_start_remains_disabled_until_generation_worker_exits(window):
     assert window.generate_btn.isEnabled()
 
 
+def test_stopped_is_shown_only_after_local_worker_exit(window):
+    class Worker(QObject):
+        stopped = Signal()
+        finished = Signal()
+
+    worker = Worker()
+    window._worker = worker
+    window._generation_state = "stopping"
+    window.status_label.setText("Stopping local generation...")
+    window.generate_btn.setEnabled(False)
+    worker.stopped.connect(window._on_generation_stopped)
+    worker.finished.connect(window._on_generation_worker_finished)
+    worker.stopped.emit()
+    assert window.status_label.text().startswith("Stopping")
+    assert not window.generate_btn.isEnabled()
+    worker.finished.emit()
+    assert window.status_label.text().startswith("Stopped locally")
+    assert "unconfirmed" in window.status_label.text()
+    assert window.generate_btn.isEnabled()
+
+
 def test_late_generation_signal_from_old_worker_is_ignored(window):
     class ProgressSource(QObject):
         progress = Signal(int, int, str)

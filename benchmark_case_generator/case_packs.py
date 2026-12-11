@@ -23,7 +23,8 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from benchmark_case_generator import __version__
-from benchmark_case_generator.client import ModelClient
+from benchmark_case_generator.client import ModelClient, TransportCleanupError
+from benchmark_case_generator.lifecycle import GenerationCancelled
 
 
 CONTESTED_CLAIMS_PACK_ID = "contested_claims_political_neutrality_v1"
@@ -804,6 +805,7 @@ class EvaluationPackGenerator:
                 try:
                     response = self.client.chat_completion(
                         messages=self._messages(case, prior),
+                        cancel_requested=cancel_requested,
                         max_tokens=min(
                             1024,
                             max(
@@ -833,9 +835,13 @@ class EvaluationPackGenerator:
                         accepted_prompts=prior,
                     )
                     break
-                except PackGenerationCancelled:
+                except (PackGenerationCancelled, TransportCleanupError):
                     raise
+                except GenerationCancelled:
+                    raise PackGenerationCancelled() from None
                 except Exception as error:
+                    if is_cancelled():
+                        raise PackGenerationCancelled() from None
                     last_reason = str(error) or error.__class__.__name__
             else:
                 raise PackGenerationError(case.case_id, self.max_retries, last_reason)

@@ -10,7 +10,7 @@ from typing import Optional
 from urllib.parse import urlsplit, urlunsplit
 
 from .models import CasePlan, GeneratedCase, ExpectedConclusion, Difficulty
-from .client import ModelClient
+from .client import ModelClient, TransportCleanupError
 from .diversity import DiversityTracker, extract_code_from_markdown
 from .lifecycle import (
     GenerationCancelled,
@@ -422,7 +422,7 @@ class CaseGenerator:
             try:
                 plan_response = self._request_case_plan(conclusion, language, difficulty)
                 self.control.check()
-            except GenerationCancelled:
+            except (GenerationCancelled, TransportCleanupError):
                 raise
             except Exception:
                 print(f"  Plan generation error (attempt {plan_attempts})")
@@ -473,7 +473,7 @@ class CaseGenerator:
                     difficulty,
                 )
                 self.control.check()
-            except GenerationCancelled:
+            except (GenerationCancelled, TransportCleanupError):
                 raise
             except Exception:
                 print(f"  Plan recovery error (attempt {plan_attempts})")
@@ -571,7 +571,7 @@ class CaseGenerator:
                 self.control.check()
                 return case
 
-            except GenerationCancelled:
+            except (GenerationCancelled, TransportCleanupError):
                 raise
             except Exception:
                 print(f"  Full case error (attempt {attempt + 1})")
@@ -615,7 +615,10 @@ class CaseGenerator:
             response = self.client.chat_completion(
                 messages=messages,
                 temperature=temperature,
+                cancel_requested=lambda: self.control.stop_requested,
             )
+        except TransportCleanupError:
+            raise
         except Exception:
             # If Stop arrived during the synchronous call, cancellation takes
             # precedence over treating the transport failure as a retry.

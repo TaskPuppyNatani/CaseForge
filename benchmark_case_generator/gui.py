@@ -92,6 +92,7 @@ class GenerationWorker(QThread):
     def run(self):
         try:
             client = ModelClient(self.client_config)
+            client.cancel_requested = lambda: self.control.stop_requested
 
             state = GeneratorState(self.state_file)
             def check_connection():
@@ -202,16 +203,23 @@ class ConnectionTester(QThread):
     def __init__(self, client_config: ClientConfig):
         super().__init__()
         self.client_config = client_config
+        self._stop_requested = Event()
+
+    def stop(self):
+        self._stop_requested.set()
     
     def run(self):
         try:
             client = ModelClient(self.client_config)
+            client.cancel_requested = self._stop_requested.is_set
             if client.check_health():
-                self.success.emit(f"Connected to {self.client_config.base_url}")
+                self.success.emit("Provider responded successfully")
             else:
                 self.failure.emit("Endpoint unreachable or not responding")
-        except Exception as e:
-            self.failure.emit(str(e))
+        except GenerationCancelled:
+            return
+        except Exception:
+            self.failure.emit("Connection test failed")
 
 
 class CasePreviewDialog(QDialog):
@@ -1104,15 +1112,18 @@ class CaseForgeWindow(QMainWindow):
     def _on_generation_stopped(self):
         if self.sender() is not None and self.sender() is not self._worker:
             return
-        self._generation_state = "stopped"
+        self._generation_state = "stopping"
         self.cancel_btn.setEnabled(False)
-        self.status_label.setText("Stopped")
-        self.statusBar().showMessage("Generation stopped locally")
 
     def _on_generation_worker_finished(self):
         if self.sender() is not self._worker:
             return
         self._worker = None
+        if self._generation_state == "stopping":
+            self._generation_state = "stopped"
+            message = "Stopped locally. Server-side inference termination unconfirmed."
+            self.status_label.setText(message)
+            self.statusBar().showMessage(message)
         self.generate_btn.setEnabled(not self._closing)
         self.cancel_btn.setEnabled(False)
         self._finish_close_if_ready()
@@ -1121,7 +1132,7 @@ class CaseForgeWindow(QMainWindow):
         """Cancel ongoing generation."""
         if self._worker and self._generation_state != "stopping":
             self._generation_state = "stopping"
-            self.status_label.setText("Stopping (waiting for any active request)...")
+            self.status_label.setText("Stopping local generation...")
             self.cancel_btn.setEnabled(False)
             self._worker.stop()
     
@@ -1289,4 +1300,6 @@ def main():
 
 
 if __name__ == "__main__":
+    from multiprocessing import freeze_support
+    freeze_support()
     main()
