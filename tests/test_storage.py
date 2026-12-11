@@ -509,6 +509,44 @@ class TestRecoverableGenerationCommits:
             state.save()
         assert json.loads(path.read_bytes())["model_identifier"] == "after"
 
+    @pytest.mark.parametrize("failure", ["install", "finalize", "sync-final"])
+    def test_failed_snapshot_exposes_only_installed_progress(self, tmp_path, monkeypatch, failure):
+        state = GeneratorState(str(tmp_path / "state.json"))
+        output = OutputManager(str(tmp_path / "output"))
+        case = _make_case()
+        target = output.output_dir / case.filename
+        replace = storage_module.os.replace
+        sync = storage_module._fsync_directory
+
+        def fail_replace(src, dst):
+            if target.exists() == (failure == "finalize"):
+                raise OSError("interrupted replace")
+            replace(src, dst)
+
+        def fail_sync(directory):
+            if directory == tmp_path and target.exists():
+                raise OSError("interrupted sync")
+            sync(directory)
+
+        with state.writer(output):
+            state.initialize("test-model")
+            state.begin_run(_run_config(), count=1)
+            with monkeypatch.context() as fault:
+                if failure == "sync-final":
+                    fault.setattr(storage_module, "_fsync_directory", fail_sync)
+                else:
+                    fault.setattr(storage_module.os, "replace", fail_replace)
+                with pytest.raises(OSError, match="interrupted"):
+                    state.commit_case(case, output)
+            installed = json.loads(state.state_file.read_bytes())
+            assert state.case_count == len(installed["cases"]) == int(failure == "sync-final")
+            assert state.active_run == installed["generation_runs"][0]
+            assert ("pending_case" in installed) == (failure == "finalize")
+            assert target.exists() == (failure != "install")
+        with state.writer(output):
+            assert state.case_count == int(failure != "install")
+            assert state.active_run["status"] == ("stopped" if failure == "install" else "completed")
+
     def test_atomic_state_replace_preserves_old_file_on_replace_failure(self, tmp_path, monkeypatch):
         state_file = tmp_path / "state.json"
         state = GeneratorState(str(state_file))

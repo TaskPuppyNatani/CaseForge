@@ -4,6 +4,8 @@ import pytest
 from unittest.mock import Mock, patch, MagicMock
 import json
 import math
+import multiprocessing
+import os
 import tempfile
 import threading
 from pathlib import Path
@@ -887,26 +889,113 @@ def _durable_responses():
     return plans, markdown
 
 
+def _exit_during_second_case(root, boundary):
+    """Exit without unwinding the real writer, at a selected publication step."""
+    generator, state, output = _durable_generator(root, MockModelClient(*_durable_responses()))
+
+    def crash(*args):
+        os._exit(71)
+
+    def after_first(case):
+        if boundary == "validated":
+            generator.control.begin_commit = crash
+        elif boundary == "reserved":
+            state.commit_case = crash
+        elif boundary == "journal-temp":
+            os.replace = crash  # synced journal temp, before atomic installation
+        elif boundary == "journal":
+            state._publish_pending_case = crash
+        elif boundary == "linked":
+            state._finalize_pending_case = crash
+        elif boundary == "finalized":
+            output._remove_stage = crash
+
+    generator.generate_cases(2, on_case=after_first)
+
+
+@pytest.mark.parametrize("boundary", [
+    "validated", "reserved", "journal-temp", "journal", "linked", "finalized",
+])
+def test_process_exit_and_resume_at_publication_boundaries(tmp_path, boundary):
+    child = multiprocessing.get_context("spawn").Process(
+        target=_exit_during_second_case, args=(tmp_path, boundary)
+    )
+    child.start()
+    child.join(15)
+    if child.is_alive():
+        child.kill()
+        child.join()
+    assert child.exitcode == 71
+    plans, prompts = _durable_responses()
+    client = MockModelClient(plans[1:], prompts[1:])
+    generator, state, output = _durable_generator(tmp_path, client)
+    before = json.loads(state.state_file.read_bytes())
+    durable = boundary in {"journal", "linked", "finalized"}
+    assert ("pending_case" in before) == (boundary in {"journal", "linked"})
+    assert len(before["cases"]) == (2 if boundary == "finalized" else 1)
+    assert len(list(output.output_dir.glob("*.md"))) == (2 if boundary in {"linked", "finalized"} else 1)
+    first = output.output_dir / before["cases"][0]["filename"]
+    identity = first.stat().st_ino
+    probes = []
+    progress = []
+    generator.generate_cases(2, resume=True, before_generation=lambda: probes.append(True),
+                             on_progress=lambda done, *_: progress.append(done))
+    assert (progress[0], progress[-1]) == (2 if durable else 1, 2)
+    assert client.plan_call_count == client.case_call_count == int(not durable)
+    assert len(probes) == int(not durable)
+    assert first.stat().st_ino == identity
+    after = json.loads(state.state_file.read_bytes())
+    assert after["cases"][0] == before["cases"][0]
+    if "pending_case" in before:
+        assert after["cases"][1] == before["pending_case"]["case"]
+    assert "pending_case" not in after
+    assert state.active_run["status"] == "completed"
+    names = state.active_run["completed"]
+    assert len(set(names)) == len(after["cases"]) == 2
+    assert [(output.output_dir / name).read_bytes() for name in names] == [
+        prompt.encode() for prompt in prompts
+    ]
+
+
 class TestGenerationCancellation:
-    def test_stop_after_commit_reservation_preserves_case_and_stops_batch(self, tmp_path, monkeypatch):
+    def test_stop_wins_after_validation_before_reservation(self, tmp_path, monkeypatch):
+        client = MockModelClient(*_durable_responses())
+        generator, state, output = _durable_generator(tmp_path, client)
+        reserve = generator.control.begin_commit
+
+        def stop_first():
+            generator.control.request_stop()
+            reserve()
+
+        monkeypatch.setattr(generator.control, "begin_commit", stop_first)
+        with pytest.raises(GenerationCancelled):
+            generator.generate_cases(1)
+        assert state.active_run["status"] == "stopped"
+        assert not state.case_count and not generator.tracker.case_count
+        assert not list(output.output_dir.glob("*.md"))
+        assert "pending_case" not in json.loads(state.state_file.read_bytes())
+
+    @pytest.mark.parametrize("step", ["commit_case", "_publish_pending_case", "_finalize_pending_case"])
+    def test_stop_after_commit_reservation_preserves_case_and_stops_batch(self, tmp_path, monkeypatch, step):
         plans, markdown = _durable_responses()
         control = GenerationControl()
         client = MockModelClient(plans, markdown)
         generator, state, output = _durable_generator(tmp_path, client, control)
         entered, release = threading.Event(), threading.Event()
-        original = state.commit_case
+        original = getattr(state, step)
+        progress = []
         outcomes = []
 
-        def held_commit(case, manager):
+        def held_commit(*args):
             entered.set()
             assert release.wait(3)
-            return original(case, manager)
+            return original(*args)
 
-        monkeypatch.setattr(state, "commit_case", held_commit)
+        monkeypatch.setattr(state, step, held_commit)
 
         def run():
             try:
-                generator.generate_cases(2)
+                generator.generate_cases(2, on_progress=lambda done, *_: progress.append(done))
             except BaseException as error:
                 outcomes.append(error)
 
@@ -915,6 +1004,7 @@ class TestGenerationCancellation:
         try:
             assert entered.wait(3)
             control.request_stop()
+            assert max(progress) == state.case_count == generator.tracker.case_count == 0
         finally:
             release.set()
         thread.join(3)
@@ -923,6 +1013,7 @@ class TestGenerationCancellation:
         restored = GeneratorState(str(state.state_file))
         assert len(restored.load()) == 1
         assert restored.active_run["status"] == "stopped"
+        assert progress[-1] == generator.tracker.case_count == 1
         assert len(list(output.output_dir.glob("*.md"))) == 1
         assert client.plan_call_count == client.case_call_count == 1
 

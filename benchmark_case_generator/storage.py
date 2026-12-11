@@ -6,6 +6,13 @@ coordinates cooperating CaseForge processes on local filesystems that honor
 advisory locks. Lock files are deliberately retained: unlinking one while a
 process holds it can let another process lock a different inode.
 
+After validation, reservation only arbitrates Stop. Until the private pending
+journal is installed, a crash may leave hidden temporary files, never a
+published prompt. Resume regenerates the missing slot. Atomic installation
+of the synced journal commits the candidate for process-crash recovery.
+Only final state replacement advances progress and removes the journal in
+the same operation. Removing the redundant staging link is best effort.
+
 Each case commit uses a journal entry in the private state. The state is
 atomically replaced and synced before the Markdown output is published with an
 exclusive same-filesystem hard link; state is then atomically replaced again
@@ -382,6 +389,8 @@ class GeneratorState:
     def begin_run(self, config: dict, count: int, resume: bool = False, *, run_id: Optional[str] = None) -> dict:
         """Create a run or resume its latest compatible incomplete batch."""
         self._require_writer()
+        if self._data.get("pending_case") is not None:
+            raise StateRecoveryError("Reopen the writer to recover the pending case first.")
         if not isinstance(count, int) or isinstance(count, bool) or count < 1:
             raise ValueError("Generation case count must be a positive integer")
         fingerprint = _secret_free_fingerprint_config(config)
@@ -418,6 +427,8 @@ class GeneratorState:
     def set_run_status(self, status: str) -> None:
         """Persist the active run lifecycle state."""
         self._require_writer()
+        if self._data.get("pending_case") is not None:
+            raise StateRecoveryError("Reopen the writer to recover the pending case first.")
         if status not in _RUN_STATUSES:
             raise ValueError(f"Unknown generation run status: {status}")
         run = self._active_run_mutable()
@@ -430,6 +441,10 @@ class GeneratorState:
         if output.output_dir.resolve() != self._writer_output.output_dir.resolve():
             raise ValueError("Case output does not match the active generation writer")
         run = self._active_run_mutable()
+        if self._data.get("pending_case") is not None:
+            raise StateRecoveryError("Recover the pending transaction before committing another case.")
+        if case.model_identifier != self.model_identifier:
+            raise ValueError("Case model differs from private state")
         if any(item.get("filename") == case.filename for item in self._data["cases"]):
             raise ValueError("A case with this filename is already committed")
         if run["status"] not in {"generating", "retrying", "stopping", "resuming"}:
@@ -465,14 +480,22 @@ class GeneratorState:
             "stage_device": staged["device"],
             "stage_inode": staged["inode"],
         }
-        self._data["pending_case"] = pending
-        self.save()  # Process-crash recovery begins with journal installation.
+        self._install_snapshot(dict(self._data, pending_case=pending))
         self._publish_pending_case(pending, output)
         self._finalize_pending_case(pending)
         with contextlib.suppress(OSError):
             output._remove_stage(pending["stage_file"])
         output._record_published(case.filename)
         return case
+
+    def _install_snapshot(self, snapshot: dict) -> None:
+        """Expose only installed state, including on a post-replace sync error."""
+        try:
+            _atomic_json_replace(self.state_file, snapshot)
+        except OSError:
+            self.load()
+            raise
+        self._data = snapshot
 
     def ensure_model_compatible(self, active_model: str) -> None:
         """Reject resuming persisted cases with a different model identity."""
@@ -555,6 +578,10 @@ class GeneratorState:
             )
             if run is None or run_id != self._data.get("active_run_id"):
                 raise ValueError("journal run is not active")
+            if run["status"] not in _LIVE_RUN_STATUSES or len(run["completed"]) >= run["total"]:
+                raise ValueError("pending case has no available run slot")
+            if case.model_identifier != self.model_identifier:
+                raise ValueError("pending case model differs from private state")
             if filename in run["completed"]:
                 raise ValueError("pending filename is already marked complete")
             if any(item.get("filename") == filename for item in self._data["cases"]):
@@ -577,6 +604,8 @@ class GeneratorState:
                     raise StateRecoveryError(
                         f"Cannot recover case {filename}: the staged output inode has unexpected contents. Preserve all files and resolve manually."
                     )
+                # A crash may have occurred between link and directory sync.
+                _fsync_directory(output.output_dir)
             else:
                 if stage_identity is None:
                     # The journal is present and the output is absent, so its
@@ -623,12 +652,18 @@ class GeneratorState:
             raise StateRecoveryError("Pending case is already marked complete")
         if any(item.get("filename") == case.filename for item in self._data["cases"]):
             raise StateRecoveryError("Pending case is already committed")
-        self._data["cases"].append(case.to_dict())
-        run["completed"].append(case.filename)
-        if len(run["completed"]) > run["total"]:
+        completed = [*run["completed"], case.filename]
+        if len(completed) > run["total"]:
             raise StateRecoveryError("Pending case exceeds the generation run's requested count")
-        self._data.pop("pending_case", None)
-        self.save()
+        updated = dict(run, completed=completed)
+        if len(completed) == run["total"]:
+            updated["status"] = "completed"
+        snapshot = dict(self._data, cases=[*self._data["cases"], case.to_dict()])
+        snapshot["generation_runs"] = [
+            updated if item is run else item for item in self._data["generation_runs"]
+        ]
+        del snapshot["pending_case"]
+        self._install_snapshot(snapshot)
 
 
 class OutputManager:

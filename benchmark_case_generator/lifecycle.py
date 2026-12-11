@@ -18,7 +18,7 @@ class GenerationCommitError(RuntimeError):
 
 
 class GenerationControl:
-    """Linearize stop requests against provider admission and case commitment.
+    """Serialize Stop against request admission and publication reservation.
 
     ``admit_request`` and ``begin_commit`` are short admission boundaries. If
     either wins the lock before ``request_stop``, that operation has already
@@ -55,10 +55,10 @@ class GenerationControl:
             self.check()
 
     def begin_commit(self) -> None:
-        """Reserve the durable case commit unless stop already won the boundary.
+        """Reserve publication of a validated candidate against Stop only.
 
-        The storage transaction must run to completion after this method
-        returns. A later stop request cannot revoke a reserved commit.
+        This lock never covers I/O. A later Stop cannot revoke permission,
+        but a crash before journal installation leaves the slot uncommitted.
         """
 
         with self._lock:

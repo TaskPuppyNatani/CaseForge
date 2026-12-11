@@ -215,6 +215,8 @@ class CaseGenerator:
             if not isinstance(completed, list) or len(completed) > count:
                 raise ValueError("Generation run contains invalid completed-case metadata")
             if run.get("status") == "completed":
+                if on_progress:
+                    on_progress(len(completed), count, "Generation completed")
                 return []
             committed = len(completed)
 
@@ -248,15 +250,15 @@ class CaseGenerator:
                             f"Unable to generate case {slot} after the configured retry limit"
                         )
 
-                    # This admission is the cancellation/commit linearization
-                    # point. Once admitted, storage must finish or recover the
-                    # transaction even if Stop is requested during publication.
+                    # Stop competes only for permission to publish. Storage
+                    # installs the recovery journal before exposing the prompt.
                     self.control.begin_commit()
                     try:
                         self.state.commit_case(candidate, self.output)
                     except Exception as error:
                         raise GenerationCommitError(
-                            "Could not safely commit the generated case; recovery is required before continuing"
+                            "Publication failed. Reopen the original state and output folder "
+                            "to recover journaled work and retry any missing slot."
                         ) from error
 
                     self.tracker.add_case(candidate)
@@ -267,7 +269,7 @@ class CaseGenerator:
                     if on_progress:
                         on_progress(committed, count, f"Committed case {committed} of {count}")
 
-                self.state.set_run_status("completed")
+                # Final publication records completion atomically with the last slot.
                 return generated
             except GenerationCancelled:
                 self.state.set_run_status("stopped")
@@ -279,7 +281,9 @@ class CaseGenerator:
                 # must recover or fail closed before changing run status.
                 raise
             except Exception:
-                self.state.set_run_status("failed")
+                # A notification failure cannot revoke an installed final slot.
+                if self.state.active_run["status"] != "completed":
+                    self.state.set_run_status("failed")
                 raise
 
     def _effective_run_config(self, supplied: Optional[dict]) -> dict:
@@ -565,7 +569,6 @@ class CaseGenerator:
                 )
                 
                 self.control.check()
-                print(f"  Generated: {filename}")
                 return case
 
             except GenerationCancelled:
