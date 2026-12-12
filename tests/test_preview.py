@@ -8,10 +8,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QEventLoop, QItemSelectionModel, QObject, QThread, QSize, QTimer, Signal
-from PySide6.QtWidgets import QSizePolicy
+from PySide6.QtCore import QEventLoop, QItemSelectionModel, QObject, QThread, QTimer, Signal
 
-from benchmark_case_generator import gui
+from benchmark_case_generator import __version__, gui
 from benchmark_case_generator.case_packs import (
     PromptStyle,
     build_contested_claims_pack,
@@ -1094,27 +1093,471 @@ def test_builtin_pack_export_reports_existing_destination(window, monkeypatch, t
     assert "already exists" in warnings[-1][-1]
 
 
-def test_branding_is_in_bottom_action_row_and_colors_are_scoped(window):
-    branding_index = window.action_button_layout.indexOf(window.branding_widget)
-    delete_index = window.action_button_layout.indexOf(window.delete_btn)
-    save_selected_index = window.action_button_layout.indexOf(window.save_selected_btn)
-
-    assert delete_index < branding_index < save_selected_index
-    assert BRANDING_GREEN in window.caseforge_header_label.styleSheet()
+def test_sidebar_branding_uses_standardized_tpk_logo_and_authoritative_version(
+    window, monkeypatch, qapp
+):
+    assert window.sidebar_frame.isAncestorOf(window.branding_widget)
+    assert window.sidebar_frame.isAncestorOf(window.caseforge_header_label)
+    assert window.caseforge_header_label.text() == "CaseForge"
+    assert window.version_label.text() == f"v{__version__}"
     assert BRANDING_PURPLE in window.branding_label.text()
     assert BRANDING_GREEN in window.branding_label.text()
-    assert window.generated_cases_label.styleSheet() == ""
-    assert window.branding_logo_label.pixmap() is not None
-    assert not window.branding_logo_label.pixmap().isNull()
-    assert window.branding_logo_label.pixmap().size() == QSize(44, 44)
-    assert window.branding_logo_label.size() == QSize(46, 46)
-    assert window.branding_label.font().pointSize() == 13
     assert window.branding_label.font().bold()
-    assert window.branding_widget.sizePolicy().horizontalPolicy() == QSizePolicy.Expanding
-    assert window.action_button_layout.stretch(branding_index) == 1
-    assert window.branding_widget.layout().spacing() == 10
-    assert window.branding_widget.layout().contentsMargins().left() == 12
-    assert window.branding_widget.layout().contentsMargins().right() == 12
+    assert window.generated_cases_label.text() == "Generated Cases"
+
+    # Prove version badge reads dynamically from authoritative __version__ rather than hardcoding.
+    monkeypatch.setattr(gui, "__version__", "9.9.9-sentinel")
+    sentinel_window = gui.CaseForgeWindow()
+    try:
+        assert sentinel_window.version_label.text() == "v9.9.9-sentinel"
+    finally:
+        sentinel_window.close()
+        sentinel_window.deleteLater()
+        qapp.processEvents()
+
+    # Standardized TPK-Logo.png loads via resource_path and preserves its exact
+    # portrait aspect ratio (~1113/1413) without stretching or cropping.
+    pixmap = window.branding_logo_label.pixmap()
+    assert pixmap is not None
+    assert not pixmap.isNull()
+    source = window._branding_logo_source
+    assert source is not None and not source.isNull()
+    source_ratio = source.width() / source.height()
+    rendered_ratio = pixmap.width() / pixmap.height()
+    assert abs(rendered_ratio - source_ratio) < 0.02
+    assert window.branding_logo_label.isVisibleTo(window.sidebar_frame)
+
+    # Preserve existing OS icon and Rivet asset on disk.
+    assert gui.resource_path("assets/TPK-Logo.png") is not None
+    assert gui.resource_path("assets/rivet_logo.png") is not None
+    assert gui.resource_path("assets/icon.ico") is not None
+
+
+def test_five_page_navigation_does_not_interrupt_active_worker_or_expose_api_key(
+    window, qapp
+):
+    expected_pages = ("overview", "code_cases", "case_packs", "generated", "settings")
+    assert tuple(window.nav_buttons.keys()) == expected_pages
+    assert window.current_page_key() == "overview"
+
+    # Simulate an active generation worker and navigate across all 5 pages.
+    active_worker = object()
+    window._worker = active_worker
+    window._generation_state = "generating"
+    window._progress_committed = 1
+    window._progress_total = 3
+    window._has_run_progress = True
+    window.cancel_btn.setEnabled(True)
+    window._sync_lifecycle_views()
+
+    secret = "sk-nav-privacy-test-999"
+    window.navigate_to("settings")
+    assert window.current_page_key() == "settings"
+    window.api_key_input.setText(secret)
+    window.toggle_api_key_btn.setChecked(True)
+    assert window.api_key_input.echoMode() == gui.QLineEdit.Normal
+
+    for key in expected_pages:
+        window.nav_buttons[key].click()
+        assert window.current_page_key() == key
+        assert window._worker is active_worker
+        assert window.nav_buttons[key].isEnabled()
+
+    # Leaving Settings automatically re-masks any previously revealed API key.
+    window.navigate_to("overview")
+    assert window.api_key_input.echoMode() == gui.QLineEdit.Password
+    assert window.toggle_api_key_btn.isChecked() is False
+
+    # Overview and sidebar never disclose the API key.
+    for widget in (
+        window.overview_provider_detail_label,
+        window.overview_status_detail_label,
+        window.overview_resume_detail,
+        window.overview_library_detail,
+        window.sidebar_progress_label,
+        window.code_cases_provider_badge,
+    ):
+        assert secret not in widget.text()
+
+    window._worker = None
+
+
+def test_lifecycle_badges_progress_metrics_and_connection_truthfulness(window, monkeypatch):
+    info_dialogs = []
+    error_dialogs = []
+    monkeypatch.setattr(gui.QMessageBox, "information", lambda *args: info_dialogs.append(args))
+    monkeypatch.setattr(gui.QMessageBox, "critical", lambda *args: error_dialogs.append(args))
+
+    # Provider connection starts untested and never claims readiness on config alone.
+    assert window.connection_status.text() == "Not tested"
+    assert window.overview_connection_badge.text() == "Not tested"
+
+    window._on_connection_success("OK")
+    assert window.overview_connection_badge.text() == "Connected"
+    assert info_dialogs and info_dialogs[-1][-1] == "OK"
+
+    # Editing endpoint or model invalidates prior connection evidence.
+    window.model_input.setText("other-model")
+    assert window.connection_status.text() == "Not tested"
+    assert window.overview_connection_badge.text() == "Not tested"
+
+    # Authoritative lifecycle transitions stay accurate across Code Cases, Sidebar, Overview.
+    window._generation_state = "generating"
+    window._progress_committed = 1
+    window._progress_total = 4
+    window._has_run_progress = True
+    window.cancel_btn.setEnabled(True)
+    window._sync_lifecycle_views()
+    assert window.lifecycle_badge.text() == "Generating"
+    assert window.sidebar_lifecycle_badge.text() == "Generating"
+    assert window.overview_lifecycle_badge.text() == "Generating"
+    assert window.committed_metric_label.text() == "Committed: 1"
+    assert window.requested_metric_label.text() == "Requested: 4"
+    assert window.remaining_metric_label.text() == "Remaining: 3"
+    assert window.sidebar_stop_btn.isEnabled() is True
+
+    # Retrying status reported by worker transitions badge to Retrying without advancing committed count.
+    window._on_generation_progress(1, 4, "Retrying case generation")
+    assert window._generation_state == "retrying"
+    assert window.lifecycle_badge.text() == "Retrying"
+    assert window.progress_bar.value() == 1
+    assert window.remaining_metric_label.text() == "Remaining: 3"
+
+    # Stopped / Failed states are never presented as Completed.
+    window._generation_state = "stopped"
+    window.cancel_btn.setEnabled(False)
+    window._sync_lifecycle_views()
+    assert window.lifecycle_badge.text() == "Stopped"
+    assert window.overview_lifecycle_badge.text() == "Stopped"
+    assert window.sidebar_stop_btn.isEnabled() is False
+
+    window._on_generation_error("Provider unavailable")
+    assert window.lifecycle_badge.text() == "Failed"
+    assert window.overview_lifecycle_badge.text() == "Failed"
+    assert error_dialogs and error_dialogs[-1][-1] == "Provider unavailable"
+
+
+def test_g2_review_regressions_connection_invalidation_shutdown_and_overview_errors(
+    window, monkeypatch, qapp
+):
+    info_dialogs = []
+    warn_dialogs = []
+    monkeypatch.setattr(gui.QMessageBox, "information", lambda *args: info_dialogs.append(args))
+    monkeypatch.setattr(gui.QMessageBox, "warning", lambda *args: warn_dialogs.append(args))
+
+    # P1-1: Forgetting a saved OS-vault key clears prior Connected status.
+    window.base_url_input.setText("https://forget-reset.test/v1")
+    window.api_key_input.setText("sk-forget-reset")
+    window.remember_api_key_cb.setChecked(True)
+    assert window._save_provider_settings() is True
+    assert window.api_key_input.text() == ""
+    window._on_connection_success("Connected with saved key")
+    assert window.overview_connection_badge.text() == "Connected"
+
+    assert window._forget_saved_api_key() is True
+    assert window.connection_status.text() == "Not tested"
+    assert window.overview_connection_badge.text() == "Not tested"
+    assert "Not tested" in window.code_cases_provider_badge.text()
+
+    # P1-2: Editing provider target while ConnectionTester is in flight invalidates its callback.
+    stopped = []
+
+    class FakeSignal:
+        def connect(self, _slot):
+            pass
+
+    class FakeTester:
+        def __init__(self, _config):
+            self.success = FakeSignal()
+            self.failure = FakeSignal()
+            self.finished = FakeSignal()
+
+        def start(self):
+            pass
+
+        def stop(self):
+            stopped.append(True)
+
+    monkeypatch.setattr(gui, "ConnectionTester", FakeTester)
+    window._test_connection()
+    assert window._connection_state == "testing"
+    window.model_input.setText("edited-mid-flight")
+    assert stopped == [True]
+    assert window._connection_state == "untested"
+    info_dialogs.clear()
+    window._on_connection_success("Stale old-model result")
+    assert window._connection_state == "untested"
+    assert window.overview_connection_badge.text() == "Not tested"
+    assert info_dialogs == []
+    window._tester = None
+
+    # P1-3: Deferred close disables cancel_btn and keeps sidebar_stop_btn disabled on unwinding progress.
+    class RunningWorker:
+        def __init__(self):
+            self.stopped = False
+
+        def isRunning(self):
+            return True
+
+        def stop(self):
+            self.stopped = True
+
+    worker = RunningWorker()
+    window._worker = worker
+    window._generation_state = "generating"
+    window.cancel_btn.setEnabled(True)
+    window._sync_lifecycle_views()
+    assert window.sidebar_stop_btn.isEnabled() is True
+
+    window.close()
+    assert worker.stopped is True
+    assert window._closing is True
+    assert window.cancel_btn.isEnabled() is False
+    assert window.sidebar_stop_btn.isEnabled() is False
+    assert window._generation_state == "stopping"
+    window._on_generation_progress(1, 3, "Unwinding")
+    assert window.sidebar_stop_btn.isEnabled() is False
+    window._worker = None
+    window._closing = False
+
+    # P2-1: Overview surfaces invalid settings and scan errors instead of stuck Checking/Empty.
+    window._resume_timer.stop()
+    window.max_output_tokens_input.setText("not-a-number")
+    window._refresh_resume_runs()
+    assert window.overview_resume_headline.text() == "Batch check needs attention"
+    assert "Checking" not in window.overview_resume_headline.text()
+
+    window.max_output_tokens_input.setText("4096")
+    window._resume_timer.stop()
+    fake_scan = SimpleNamespace(
+        runs=[],
+        error="Another writer owns this state or output folder. Refresh after it exits.",
+        options={"client_config": ClientConfig()},
+    )
+    window._resume_scan = fake_scan
+    window._scan_revision = window._resume_revision
+    monkeypatch.setattr(window, "sender", lambda: fake_scan)
+    window._on_resume_scan_finished()
+    assert window.overview_resume_headline.text() == "Batch check needs attention"
+    assert "Another writer" in window.overview_resume_detail.text()
+
+
+def test_generated_empty_state_and_responsive_window_sizes(window, qapp):
+    assert window.minimumWidth() <= 1024
+    assert window.minimumHeight() <= 768
+
+    # Empty state toggles automatically as cases are added and removed.
+    assert window.cases_table.rowCount() == 0
+    assert window.generated_empty_card.isVisibleTo(window.page_generated) is True
+    assert window.generated_count_badge.text() == "0 cases"
+
+    add_cases(window, make_case(1), make_case(2))
+    assert window.generated_empty_card.isVisibleTo(window.page_generated) is False
+    assert window.generated_count_badge.text() == "2 cases"
+
+    # Verify all five pages lay out cleanly across supported desktop sizes (including 3440x1440).
+    window.show()
+    expected_modes = {
+        (960, 680): "compact",
+        (1024, 768): "compact",
+        (1280, 800): "compact",
+        (1920, 1080): "wide",
+        (3440, 1440): "ultrawide",
+    }
+    for width, height in ((960, 680), (1024, 768), (1280, 800), (1920, 1080), (3440, 1440)):
+        window.resize(width, height)
+        for key in ("overview", "code_cases", "case_packs", "generated", "settings"):
+            window.navigate_to(key)
+            qapp.processEvents()
+            assert window.width() == width
+            assert window.height() == height
+            assert window.sidebar_frame.width() == 236
+            assert window.pages.width() >= width - 240
+            assert window._layout_mode == expected_modes[(width, height)]
+        window.navigate_to("overview")
+        qapp.processEvents()
+        # No restrictive 1360px cap: on ultrawide, grids expand across full workspace width
+        # while numeric spinboxes stay compact rather than stretching across the screen.
+        if width >= 3000:
+            overview_cols = {
+                window._overview_grid.getItemPosition(
+                    window._overview_grid.indexOf(card)
+                )[1]
+                for card in (
+                    window._overview_provider_card,
+                    window._overview_lifecycle_card,
+                    window._overview_resume_card,
+                    window._overview_library_card,
+                )
+            }
+            settings_cols = {
+                window._settings_grid.getItemPosition(
+                    window._settings_grid.indexOf(card)
+                )[1]
+                for card in (
+                    window._settings_conn_card,
+                    window._settings_cred_card,
+                    window._settings_inf_card,
+                )
+            }
+            code_cases_cols = {
+                window._code_cases_grid.getItemPosition(
+                    window._code_cases_grid.indexOf(card)
+                )[1]
+                for card in (
+                    window.progress_group,
+                    window._code_cases_resume_card,
+                    window._code_cases_settings_card,
+                    window._code_cases_distribution_card,
+                )
+            }
+            case_packs_cols = {
+                window._case_packs_grid.getItemPosition(
+                    window._case_packs_grid.indexOf(card)
+                )[1]
+                for card in (
+                    window._case_packs_select_card,
+                    window._case_packs_progress_card,
+                )
+            }
+            assert overview_cols == {0, 1, 2, 3}
+            assert settings_cols == {0, 1, 2}
+            assert code_cases_cols == {0, 1, 2}
+            assert case_packs_cols == {0, 1}
+            assert window.page_overview.widget().width() >= width - 300
+        window.navigate_to("code_cases")
+        qapp.processEvents()
+        assert window.generate_btn.height() >= 30
+        assert window.cancel_btn.height() >= 30
+        assert window.resume_btn.height() >= 24
+        assert window.bug_ratio_spin.width() <= 160
+        window.navigate_to("settings")
+        qapp.processEvents()
+        assert window.save_provider_settings_btn.height() >= 24
+        assert window.api_key_input.width() >= 200
+
+    # Logo scales ~50% larger (~188x238) on spacious screens and shrinks cleanly at 960x680 active.
+    window.resize(1920, 1080)
+    qapp.processEvents()
+    large_size = window.branding_logo_label.size()
+    assert large_size.height() >= 220
+    assert large_size.width() >= 175
+    window._generation_state = "generating"
+    window.cancel_btn.setEnabled(True)
+    window._sync_lifecycle_views()
+    window.resize(960, 680)
+    qapp.processEvents()
+    compact_size = window.branding_logo_label.size()
+    assert compact_size.height() < large_size.height()
+    assert window.sidebar_frame.sizeHint().height() <= 680
+
+
+def test_token_budget_editable_dropdown_presets_custom_values_and_constraints(
+    window, monkeypatch, qapp
+):
+    from benchmark_case_generator.client import InferenceSettingsError, ModelClient
+
+    expected_numeric = [
+        "1,024", "2,048", "4,096", "8,192", "16,384", "32,768", "65,536", "131,072"
+    ]
+
+    def combo_items(combo):
+        return [combo.itemText(i) for i in range(combo.count())]
+
+    # Generic OpenAI-compatible only exposes valid presets:
+    # - Thinking Budget: Provider Default only (overrides rejected by client contract)
+    # - Maximum Output Tokens: explicit numeric presets only (no Provider Default)
+    assert window.provider_profile_combo.currentData() == "openai-compatible"
+    assert combo_items(window.thinking_budget_combo) == ["Provider Default"]
+    assert combo_items(window.max_output_tokens_combo) == expected_numeric
+
+    # Selecting a formatted preset in Maximum Output Tokens parses as exact integer.
+    idx_8192 = window.max_output_tokens_combo.findData(8192)
+    assert idx_8192 >= 0
+    window._on_token_preset_activated(window.max_output_tokens_combo, idx_8192)
+    assert window.max_output_tokens_input.text() == "8,192"
+    assert window._get_client_config().max_tokens == 8192
+
+    # Switch to Strata -> both dropdowns expose Provider Default + all 8 numeric presets,
+    # and the current value is preserved.
+    window.provider_profile_combo.setCurrentIndex(
+        window.provider_profile_combo.findData("strata")
+    )
+    assert window.max_output_tokens_input.text() == "8,192"
+    assert combo_items(window.thinking_budget_combo) == ["Provider Default", *expected_numeric]
+    assert combo_items(window.max_output_tokens_combo) == ["Provider Default", *expected_numeric]
+
+    # Strata + Reasoning Effort Off hides invalid positive thinking presets while custom "0" works.
+    window.reasoning_effort_combo.setCurrentIndex(
+        window.reasoning_effort_combo.findData("none")
+    )
+    assert combo_items(window.thinking_budget_combo) == ["Provider Default"]
+    window.thinking_budget_input.setText("0")
+    assert window._get_client_config().reasoning_budget_tokens == 0
+
+    # Restore Medium effort, pick formatted presets (4,096 thinking / 32,768 output), save & reload.
+    window.reasoning_effort_combo.setCurrentIndex(
+        window.reasoning_effort_combo.findData("medium")
+    )
+    window._on_token_preset_activated(
+        window.thinking_budget_combo, window.thinking_budget_combo.findData(4096)
+    )
+    window._on_token_preset_activated(
+        window.max_output_tokens_combo, window.max_output_tokens_combo.findData(32768)
+    )
+    cfg = window._get_client_config()
+    assert cfg.reasoning_budget_tokens == 4096
+    assert cfg.max_tokens == 32768
+
+    # Verify request serialization through ModelClient sends exact integers.
+    sent_payloads = []
+
+    def fake_post(session, url, payload, timeout):
+        sent_payloads.append(payload)
+        return {"choices": [{"message": {"content": "ok"}}]}
+
+    monkeypatch.setattr("benchmark_case_generator.client._post", fake_post)
+    ModelClient(cfg).chat_completion([{"role": "user", "content": "hi"}])
+    assert sent_payloads[-1]["reasoning_budget_tokens"] == 4096
+    assert sent_payloads[-1]["max_tokens"] == 32768
+
+    assert window._save_provider_settings() is True
+    saved = json.loads(gui.settings_file().read_text(encoding="utf-8"))
+    assert saved["reasoning_budget_tokens"] == 4096
+    assert saved["max_tokens"] == 32768
+
+    # Selecting Provider Default clears both fields to None and omits them from request payloads.
+    window._on_token_preset_activated(
+        window.thinking_budget_combo, window.thinking_budget_combo.findData(None)
+    )
+    window._on_token_preset_activated(
+        window.max_output_tokens_combo, window.max_output_tokens_combo.findData(None)
+    )
+    assert window.thinking_budget_input.text() == ""
+    assert window.max_output_tokens_input.text() == ""
+    default_cfg = window._get_client_config()
+    assert default_cfg.reasoning_budget_tokens is None
+    assert default_cfg.max_tokens is None
+    ModelClient(default_cfg).chat_completion([{"role": "user", "content": "hi"}])
+    assert "reasoning_budget_tokens" not in sent_payloads[-1]
+    assert "max_tokens" not in sent_payloads[-1]
+
+    # Custom numeric values work and malformed or contradictory values still raise InferenceSettingsError.
+    window.thinking_budget_input.setText("2500")
+    window.max_output_tokens_input.setText("6000")
+    custom_cfg = window._get_client_config()
+    assert custom_cfg.reasoning_budget_tokens == 2500
+    assert custom_cfg.max_tokens == 6000
+
+    for bad_text in ("-100", "1,23", "4.5", "abc"):
+        window.max_output_tokens_input.setText(bad_text)
+        with pytest.raises(InferenceSettingsError):
+            window._get_client_config()
+
+    window.thinking_budget_input.setText("8,192")
+    window.max_output_tokens_input.setText("4,096")
+    with pytest.raises(InferenceSettingsError, match="below the output limit"):
+        window._get_client_config()
 
 
 def test_gui_settings_save_excludes_api_key_but_persists_ordinary_settings(
@@ -1267,3 +1710,70 @@ def test_output_folder_selection_persists_and_restores_without_api_key(
     finally:
         reloaded.close()
         reloaded.deleteLater()
+
+
+def test_language_list_selection_rows_do_not_overlap(window, qapp):
+    window.show()
+    window.resize(1920, 1080)
+    window.navigate_to("code_cases")
+    qapp.processEvents()
+
+    lst = window.language_list
+    assert lst.count() >= 6
+    # Select both adjacent rows (0, 1, 2) and non-adjacent rows (4, 6).
+    selected_indices = [0, 1, 2, 4, 6]
+    for idx in selected_indices:
+        lst.item(idx).setSelected(True)
+    qapp.processEvents()
+
+    expected_langs = [lst.item(idx).text() for idx in selected_indices]
+    assert window._get_languages() == expected_langs
+
+    # Verify uniform readable row height and strict non-overlap between consecutive rows.
+    rects = [lst.visualItemRect(lst.item(idx)) for idx in range(min(lst.count(), 7))]
+    heights = {rect.height() for rect in rects}
+    assert len(heights) == 1
+    assert next(iter(heights)) >= 24
+    for prev_rect, next_rect in zip(rects, rects[1:]):
+        assert prev_rect.bottom() < next_rect.top(), (
+            f"Overlapping language rows: {prev_rect} vs {next_rect}"
+        )
+
+
+def test_numeric_spinbox_arrows_render_with_visible_contrast_and_behavior(window, qapp):
+    window.show()
+    window.resize(1920, 1080)
+    window.navigate_to("code_cases")
+    qapp.processEvents()
+
+    for spin in (
+        window.count_spin,
+        window.retries_spin,
+        window.bug_ratio_spin,
+        window.correct_ratio_spin,
+    ):
+        original = spin.value()
+        spin.stepUp()
+        assert spin.value() == min(spin.maximum(), original + 1)
+        spin.stepDown()
+        assert spin.value() == original
+
+        image = spin.grab().toImage()
+        width = image.width()
+        height = image.height()
+        # Inspect the right-side up/down arrow button region (both upper and lower halves).
+        btn_left = max(0, width - 22)
+        upper_bright = 0
+        lower_bright = 0
+        mid_y = height // 2
+        for y in range(2, height - 2):
+            for x in range(btn_left, width - 2):
+                color = image.pixelColor(x, y)
+                luma = 0.2126 * color.red() + 0.7152 * color.green() + 0.0722 * color.blue()
+                if luma >= 150:
+                    if y < mid_y:
+                        upper_bright += 1
+                    else:
+                        lower_bright += 1
+        assert upper_bright >= 6, f"Up arrow not visibly rendered for {spin}"
+        assert lower_bright >= 6, f"Down arrow not visibly rendered for {spin}"

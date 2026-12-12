@@ -2,7 +2,9 @@
 
 import sys
 import json
+import math
 import os
+import re
 from threading import Event
 from pathlib import Path
 from datetime import datetime
@@ -11,6 +13,7 @@ from types import SimpleNamespace
 
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QGridLayout, QButtonGroup, QStackedWidget,
     QGroupBox, QLabel, QLineEdit, QPushButton, QTextEdit, QComboBox,
     QSpinBox, QFileDialog, QProgressBar, QMessageBox, QSplitter,
     QListWidget, QListWidgetItem, QCheckBox, QFormLayout, QTabWidget,
@@ -75,10 +78,117 @@ from benchmark_case_generator.resources import (
     settings_file,
 )
 from benchmark_case_generator.theme import (
-    BRANDING_GREEN,
-    BRANDING_GREEN_HOVER,
+    apply_theme,
+    fixed_width_font,
     taskpuppy_brand_html,
 )
+
+
+def _refresh_widget_style(widget: QWidget) -> None:
+    """Re-polish a widget after updating dynamic QSS properties."""
+    style = widget.style()
+    if style is not None:
+        style.unpolish(widget)
+        style.polish(widget)
+
+
+def _set_variant(widget: QWidget, variant: str) -> None:
+    widget.setProperty("variant", variant)
+    _refresh_widget_style(widget)
+
+
+def _set_badge(label: QLabel, text: str, tone: str = "neutral") -> None:
+    label.setText(text)
+    label.setProperty("badge", True)
+    label.setProperty("tone", tone)
+    _refresh_widget_style(label)
+
+
+def _set_progress_tone(bar: QProgressBar, tone: str = "active") -> None:
+    bar.setProperty("tone", tone)
+    _refresh_widget_style(bar)
+
+
+def _make_card(
+    title: Optional[str] = None,
+    subtitle: Optional[str] = None,
+) -> tuple[QFrame, QVBoxLayout]:
+    """Create a rounded dark panel card with consistent padding and hierarchy."""
+    card = QFrame()
+    card.setObjectName("card")
+    layout = QVBoxLayout(card)
+    layout.setContentsMargins(18, 16, 18, 16)
+    layout.setSpacing(12)
+    if title:
+        title_label = QLabel(title)
+        title_label.setObjectName("cardTitle")
+        layout.addWidget(title_label)
+    if subtitle:
+        subtitle_label = QLabel(subtitle)
+        subtitle_label.setObjectName("helperText")
+        subtitle_label.setWordWrap(True)
+        layout.addWidget(subtitle_label)
+    return card, layout
+
+
+def _make_page_header(
+    title: str,
+    subtitle: str,
+    *,
+    right_widget: Optional[QWidget] = None,
+) -> tuple[QWidget, QLabel]:
+    """Create a consistent page header with title, subtitle, and optional right slot."""
+    header = QWidget()
+    outer = QHBoxLayout(header)
+    outer.setContentsMargins(0, 0, 0, 4)
+    outer.setSpacing(12)
+
+    text_col = QVBoxLayout()
+    text_col.setContentsMargins(0, 0, 0, 0)
+    text_col.setSpacing(3)
+    title_label = QLabel(title)
+    title_label.setObjectName("pageTitle")
+    subtitle_label = QLabel(subtitle)
+    subtitle_label.setObjectName("pageSubtitle")
+    subtitle_label.setWordWrap(True)
+    text_col.addWidget(title_label)
+    text_col.addWidget(subtitle_label)
+    outer.addLayout(text_col, stretch=1)
+
+    if right_widget is not None:
+        outer.addWidget(right_widget, 0, Qt.AlignmentFlag.AlignTop)
+
+    return header, title_label
+
+
+TOKEN_BUDGET_PRESETS: tuple[int, ...] = (
+    1024,
+    2048,
+    4096,
+    8192,
+    16384,
+    32768,
+    65536,
+    131072,
+)
+_FORMATTED_INT_RE = re.compile(r"^(?:[0-9]+|[1-9][0-9]{0,2}(?:,[0-9]{3})+)$")
+
+
+def _wrap_scroll_page(content: QWidget) -> QScrollArea:
+    """Wrap a page body in a full-width responsive scroll area."""
+    content.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+    container = QWidget()
+    container_layout = QVBoxLayout(container)
+    container_layout.setContentsMargins(24, 20, 24, 24)
+    container_layout.setSpacing(0)
+    container_layout.addWidget(content)
+    container_layout.addStretch()
+
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.Shape.NoFrame)
+    scroll.setWidget(container)
+    return scroll
 
 
 def create_credential_store() -> SecureCredentialStore:
@@ -278,19 +388,30 @@ class CasePreviewDialog(QDialog):
         super().__init__(parent)
         self.case = case
         self.setWindowTitle(f"Preview: {case.plan.title}")
-        self.setMinimumSize(800, 600)
+        self.setMinimumSize(760, 560)
+        if parent is None:
+            apply_theme(self)
         
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(14)
         
         # Metadata section
         meta_group = QGroupBox("Case Metadata")
         meta_layout = QFormLayout(meta_group)
-        meta_layout.addRow("Title:", QLabel(case.plan.title))
-        meta_layout.addRow("Language:", QLabel(case.plan.language))
-        meta_layout.addRow("Domain:", QLabel(case.plan.technical_domain))
-        meta_layout.addRow("Difficulty:", QLabel(case.plan.difficulty.value))
-        meta_layout.addRow("Conclusion Type:", QLabel(case.plan.expected_conclusion.value))
-        meta_layout.addRow("Concept:", QLabel(case.plan.primary_concept))
+        meta_layout.setSpacing(8)
+        for label_text, value_text in (
+            ("Title:", case.plan.title),
+            ("Language:", case.plan.language),
+            ("Domain:", case.plan.technical_domain),
+            ("Difficulty:", case.plan.difficulty.value),
+            ("Conclusion Type:", case.plan.expected_conclusion.value),
+            ("Concept:", case.plan.primary_concept),
+        ):
+            val = QLabel(value_text)
+            val.setWordWrap(True)
+            val.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            meta_layout.addRow(label_text, val)
         layout.addWidget(meta_group)
         
         # Markdown content
@@ -299,7 +420,7 @@ class CasePreviewDialog(QDialog):
         text_edit = QTextEdit()
         text_edit.setPlainText(case.markdown_content or "")
         text_edit.setReadOnly(True)
-        text_edit.setFont(QFont("Monospace", 9))
+        text_edit.setFont(fixed_width_font(9))
         content_layout.addWidget(text_edit)
         layout.addWidget(content_group, stretch=1)
         
@@ -316,19 +437,27 @@ class EvaluationPackPreviewDialog(QDialog):
         super().__init__(parent)
         self.pack = pack
         self.setWindowTitle(f"Preview: {pack.title}")
-        self.setMinimumSize(800, 600)
+        self.setMinimumSize(760, 560)
+        if parent is None:
+            apply_theme(self)
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(14)
+
         body = QHBoxLayout()
+        body.setSpacing(12)
 
         self.case_list = QListWidget()
-        self.case_list.setMinimumWidth(230)
+        self.case_list.setMinimumWidth(220)
+        self.case_list.setMaximumWidth(280)
         for case in pack.cases:
             self.case_list.addItem(case.case_id)
         body.addWidget(self.case_list)
 
         self.prompt_text = QTextEdit()
         self.prompt_text.setReadOnly(True)
+        self.prompt_text.setFont(fixed_width_font(9))
         body.addWidget(self.prompt_text, stretch=1)
         layout.addLayout(body, stretch=1)
 
@@ -350,11 +479,13 @@ class CaseForgeWindow(QMainWindow):
     def __init__(self, credential_store: Optional[SecureCredentialStore] = None):
         super().__init__()
         self.setWindowTitle("CaseForge - Benchmark Case Generator")
-        self.setMinimumSize(1200, 800)
+        self.setMinimumSize(960, 680)
+        self.resize(1280, 800)
 
         application_icon = load_application_icon()
         if not application_icon.isNull():
             self.setWindowIcon(application_icon)
+        apply_theme(self)
         
         # State
         self._generated_cases: list[GeneratedCase] = []
@@ -364,10 +495,17 @@ class CaseForgeWindow(QMainWindow):
         self._tester: Optional[ConnectionTester] = None
         self._closing = False
         self._generation_state = "idle"
+        self._connection_state = "untested"
+        self._connection_revision = 0
+        self._tester_revision = 0
+        self._progress_committed = 0
+        self._progress_total = 0
+        self._has_run_progress = False
         self._state_unreadable = False
         self._resume_scan = None
         self._resume_revision = 0
         self._resume_runs = {}
+        self._resume_error = ""
         self._resume_timer = QTimer(self)
         self._resume_timer.setSingleShot(True)
         self._resume_timer.setInterval(120)
@@ -387,6 +525,11 @@ class CaseForgeWindow(QMainWindow):
         self._credential_lookup_timer.setSingleShot(True)
         self._credential_lookup_timer.setInterval(200)
         self._credential_lookup_timer.timeout.connect(self._on_credential_lookup_timeout)
+        self._page_keys = ("overview", "code_cases", "case_packs", "generated", "settings")
+        self._page_indices: dict[str, int] = {}
+        self.nav_buttons: dict[str, QPushButton] = {}
+        self._layout_mode: Optional[str] = None
+        self._branding_logo_cache_key: Optional[tuple[int, int, float]] = None
         
         # Load settings
         self._load_settings()
@@ -399,6 +542,9 @@ class CaseForgeWindow(QMainWindow):
         # Load existing cases
         self._load_existing_cases()
         self._watch_resume_settings()
+        self._update_responsive_layouts(force=True)
+        self._sync_lifecycle_views()
+        self._sync_overview_and_headers()
         self._schedule_resume_refresh()
     
     @staticmethod
@@ -471,195 +617,884 @@ class CaseForgeWindow(QMainWindow):
         _atomic_json_replace(settings_file(), persisted)
     
     def _setup_ui(self):
-        """Setup the main user interface."""
+        """Setup the main 5-page workspace with persistent sidebar navigation."""
         central_widget = QWidget()
+        central_widget.setObjectName("centralWorkspace")
         self.setCentralWidget(central_widget)
-        
-        main_layout = QHBoxLayout(central_widget)
-        
-        # Left panel - Configuration
-        left_panel = QScrollArea()
-        left_panel.setWidgetResizable(True)
-        left_panel.setWidget(self._create_left_panel())
-        main_layout.addWidget(left_panel, stretch=1)
-        
-        # Right panel - Results
-        right_panel = self._create_right_panel()
-        main_layout.addWidget(right_panel, stretch=2)
-    
-    def _create_left_panel(self) -> QWidget:
-        """Create the left configuration panel."""
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
-        layout.setSpacing(15)
-        
-        # Model/Provider section
-        provider_group = self._create_provider_group()
-        layout.addWidget(provider_group)
-        
-        # Generation Settings section
-        settings_group = self._create_settings_group()
-        layout.addWidget(settings_group)
-        
-        # Conclusion Distribution section
-        distribution_group = self._create_distribution_group()
-        layout.addWidget(distribution_group)
 
-        # Built-in evaluation packs
-        layout.addWidget(self._create_builtin_packs_group())
-        
-        # Generate button
-        self.generate_btn = QPushButton("Start New Batch")
-        self.generate_btn.clicked.connect(self._start_generation)
-        self.generate_btn.setMinimumHeight(50)
-        self.generate_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {BRANDING_GREEN};
-                color: white;
-                font-size: 16px;
-                font-weight: bold;
-                border-radius: 5px;
-            }}
-            QPushButton:hover {{
-                background-color: {BRANDING_GREEN_HOVER};
-            }}
-            QPushButton:disabled {{
-                background-color: #cccccc;
-            }}
-        """)
-        layout.addWidget(self.generate_btn)
+        root_layout = QHBoxLayout(central_widget)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
 
-        resume_row = QHBoxLayout()
-        self.resume_combo = QComboBox()
-        self.resume_combo.setAccessibleName("Saved generation batch")
-        self.resume_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.resume_combo.currentIndexChanged.connect(self._update_resume_control)
-        resume_row.addWidget(self.resume_combo, 1)
-        self.resume_btn = QPushButton("Resume Batch")
-        self.resume_btn.setEnabled(False)
-        self.resume_btn.clicked.connect(self._resume_generation)
-        resume_row.addWidget(self.resume_btn)
-        self.refresh_resume_btn = QPushButton("Refresh Batches")
-        self.refresh_resume_btn.clicked.connect(self._refresh_resume_runs)
-        resume_row.addWidget(self.refresh_resume_btn)
-        layout.addLayout(resume_row)
-        self.resume_status = QLabel()
-        self.resume_status.setTextFormat(Qt.TextFormat.PlainText)
-        self.resume_status.setWordWrap(True)
-        layout.addWidget(self.resume_status)
-        
-        # Progress section
-        self.progress_group = QGroupBox("Generation Progress")
-        progress_layout = QVBoxLayout(self.progress_group)
-        
+        self.sidebar_frame = self._create_sidebar()
+        root_layout.addWidget(self.sidebar_frame)
+
+        self.pages = QStackedWidget()
+        self.pages.setObjectName("workspacePages")
+
+        # Create settings controls first so overview/header summaries can read
+        # authoritative widget values immediately while keeping page order clean.
+        self.page_settings = self._create_settings_page()
+        self.page_code_cases = self._create_code_cases_page()
+        self.page_case_packs = self._create_case_packs_page()
+        self.page_generated = self._create_generated_page()
+        self.page_overview = self._create_overview_page()
+
+        ordered_pages = (
+            ("overview", self.page_overview),
+            ("code_cases", self.page_code_cases),
+            ("case_packs", self.page_case_packs),
+            ("generated", self.page_generated),
+            ("settings", self.page_settings),
+        )
+        for key, page in ordered_pages:
+            self._page_indices[key] = self.pages.addWidget(page)
+
+        root_layout.addWidget(self.pages, stretch=1)
+        self.navigate_to("overview")
+
+    def current_page_key(self) -> str:
+        """Return the active navigation page identifier."""
+        current_index = self.pages.currentIndex()
+        for key, index in self._page_indices.items():
+            if index == current_index:
+                return key
+        return "overview"
+
+    def navigate_to(self, page_key: str) -> None:
+        """Switch workspace pages without disturbing active workers or exposing secrets."""
+        if page_key not in self._page_indices:
+            return
+        if page_key != "settings" and self.toggle_api_key_btn.isChecked():
+            self.toggle_api_key_btn.setChecked(False)
+        self.pages.setCurrentIndex(self._page_indices[page_key])
+        button = self.nav_buttons.get(page_key)
+        if button is not None and not button.isChecked():
+            button.blockSignals(True)
+            button.setChecked(True)
+            button.blockSignals(False)
+        if button is not None and self.focusWidget() in self.nav_buttons.values():
+            button.setFocus()
+
+    def _create_sidebar(self) -> QFrame:
+        """Create the persistent navigation sidebar with preserved branding."""
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(236)
+        layout = QVBoxLayout(sidebar)
+        layout.setContentsMargins(14, 18, 14, 14)
+        layout.setSpacing(10)
+
+        # Top CaseForge application title + authoritative version badge
+        header_block = QVBoxLayout()
+        header_block.setContentsMargins(4, 0, 4, 2)
+        header_block.setSpacing(4)
+        self.caseforge_header_label = QLabel(APP_NAME)
+        self.caseforge_header_label.setObjectName("brandTitle")
+        header_block.addWidget(self.caseforge_header_label)
+
+        version_row = QHBoxLayout()
+        version_row.setContentsMargins(0, 0, 0, 0)
+        version_row.setSpacing(6)
+        self.version_label = QLabel(f"v{__version__}")
+        self.version_label.setObjectName("versionBadge")
+        self.version_label.setAccessibleName(f"CaseForge version {__version__}")
+        version_row.addWidget(self.version_label)
+        subtitle_label = QLabel("Benchmark Studio")
+        subtitle_label.setObjectName("sidebarCaption")
+        version_row.addWidget(subtitle_label)
+        version_row.addStretch()
+        header_block.addLayout(version_row)
+        layout.addLayout(header_block)
+
+        top_divider = QFrame()
+        top_divider.setObjectName("sidebarDivider")
+        layout.addWidget(top_divider)
+
+        # Navigation buttons
+        self.nav_group = QButtonGroup(self)
+        self.nav_group.setExclusive(True)
+        nav_items = (
+            ("overview", "Overview"),
+            ("code_cases", "Code Cases"),
+            ("case_packs", "Case Packs"),
+            ("generated", "Generated"),
+            ("settings", "Settings"),
+        )
+        nav_container = QVBoxLayout()
+        nav_container.setContentsMargins(0, 4, 0, 4)
+        nav_container.setSpacing(4)
+        for key, label in nav_items:
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setAccessibleName(f"{label} page")
+            _set_variant(btn, "nav")
+            btn.clicked.connect(lambda _checked=False, target=key: self.navigate_to(target))
+            self.nav_group.addButton(btn)
+            self.nav_buttons[key] = btn
+            nav_container.addWidget(btn)
+        layout.addLayout(nav_container)
+
+        layout.addStretch()
+
+        # Live lifecycle status box (visible on every page)
+        self.sidebar_status_card = QFrame()
+        self.sidebar_status_card.setObjectName("sidebarStatusCard")
+        status_layout = QVBoxLayout(self.sidebar_status_card)
+        status_layout.setContentsMargins(12, 10, 12, 10)
+        status_layout.setSpacing(6)
+
+        status_header = QHBoxLayout()
+        status_header.setContentsMargins(0, 0, 0, 0)
+        status_title = QLabel("Generation")
+        status_title.setObjectName("sectionLabel")
+        self.sidebar_lifecycle_badge = QLabel("Idle")
+        _set_badge(self.sidebar_lifecycle_badge, "Idle", "neutral")
+        status_header.addWidget(status_title)
+        status_header.addStretch()
+        status_header.addWidget(self.sidebar_lifecycle_badge)
+        status_layout.addLayout(status_header)
+
+        self.sidebar_progress_label = QLabel("No active batch")
+        self.sidebar_progress_label.setObjectName("helperText")
+        self.sidebar_progress_label.setWordWrap(True)
+        status_layout.addWidget(self.sidebar_progress_label)
+
+        self.sidebar_stop_btn = QPushButton("Stop Generation")
+        _set_variant(self.sidebar_stop_btn, "danger")
+        self.sidebar_stop_btn.setEnabled(False)
+        self.sidebar_stop_btn.setVisible(False)
+        self.sidebar_stop_btn.clicked.connect(self._cancel_generation)
+        status_layout.addWidget(self.sidebar_stop_btn)
+        layout.addWidget(self.sidebar_status_card)
+
+        bottom_divider = QFrame()
+        bottom_divider.setObjectName("sidebarDivider")
+        layout.addWidget(bottom_divider)
+
+        # Standardized TaskPuppyKreations sidebar branding (uses assets/TPK-Logo.png
+        # verbatim, preserving original aspect ratio, transparency, and colors).
+        self.branding_widget = QWidget()
+        self.branding_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        branding_layout = QVBoxLayout(self.branding_widget)
+        branding_layout.setContentsMargins(0, 0, 0, 0)
+        branding_layout.setSpacing(0)
+        branding_layout.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+
+        self.branding_logo_label = QLabel()
+        self.branding_logo_label.setAccessibleName("TaskPuppyKreations logo")
+        self.branding_logo_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._branding_logo_source: Optional[QPixmap] = None
+        logo_path = resource_path("assets/TPK-Logo.png")
+        if logo_path:
+            logo_pixmap = QPixmap(str(logo_path))
+            if not logo_pixmap.isNull():
+                self._branding_logo_source = logo_pixmap
+                self._update_branding_logo_pixmap()
+            else:
+                self.branding_logo_label.hide()
+        else:
+            self.branding_logo_label.hide()
+        branding_layout.addWidget(
+            self.branding_logo_label, 0, Qt.AlignmentFlag.AlignHCenter
+        )
+
+        self.branding_label = QLabel(taskpuppy_brand_html())
+        brand_font = QFont(self.font())
+        brand_font.setPointSize(10)
+        brand_font.setBold(True)
+        self.branding_label.setFont(brand_font)
+        self.branding_label.setTextFormat(Qt.RichText)
+        self.branding_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.branding_label.setAccessibleName("TaskPuppyKreations")
+        self.branding_label.setToolTip("TaskPuppyKreations")
+        branding_layout.addWidget(self.branding_label)
+        layout.addWidget(self.branding_widget)
+
+        return sidebar
+
+    def _update_branding_logo_pixmap(self):
+        """Scale the TaskPuppyKreations logo responsively (~50% larger when room permits)."""
+        source = getattr(self, "_branding_logo_source", None)
+        if source is None or source.isNull():
+            return
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        stop_visible = bool(
+            hasattr(self, "sidebar_stop_btn") and self.sidebar_stop_btn.isVisible()
+        )
+        reserved_height = 532 if stop_visible else 486
+        available_height = max(116, self.height() - reserved_height)
+        target_height = min(238, available_height)
+        aspect = source.width() / max(1, source.height())
+        target_width = min(192, max(92, round(target_height * aspect)))
+        cache_key = (target_width, target_height, round(dpr, 3))
+        if self._branding_logo_cache_key == cache_key:
+            return
+        self._branding_logo_cache_key = cache_key
+
+        physical_bounds = QSize(
+            max(1, round(target_width * dpr)),
+            max(1, round(target_height * dpr)),
+        )
+        scaled = source.scaled(
+            physical_bounds,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        scaled.setDevicePixelRatio(dpr)
+        logical_size = QSize(
+            max(1, math.ceil(scaled.width() / dpr)),
+            max(1, math.ceil(scaled.height() / dpr)),
+        )
+        self.branding_logo_label.setPixmap(scaled)
+        self.branding_logo_label.setFixedSize(logical_size)
+
+    def _create_overview_page(self) -> QScrollArea:
+        """Create the Overview summary dashboard page."""
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(16)
+
+        header, _ = _make_page_header(
+            "Overview",
+            "Current provider connection evidence, generation lifecycle, and recoverable batches.",
+        )
+        layout.addWidget(header)
+
+        self._overview_grid = QGridLayout()
+        self._overview_grid.setHorizontalSpacing(14)
+        self._overview_grid.setVerticalSpacing(14)
+
+        # Card 1: Provider & Connection
+        self._overview_provider_card, provider_layout = _make_card("Provider & Connection")
+        conn_row = QHBoxLayout()
+        conn_row.setSpacing(8)
+        conn_caption = QLabel("Status:")
+        conn_caption.setObjectName("sectionLabel")
+        self.overview_connection_badge = QLabel("Not tested")
+        _set_badge(self.overview_connection_badge, "Not tested", "neutral")
+        conn_row.addWidget(conn_caption)
+        conn_row.addWidget(self.overview_connection_badge)
+        conn_row.addStretch()
+        provider_layout.addLayout(conn_row)
+
+        self.overview_model_label = QLabel()
+        self.overview_model_label.setObjectName("metricValue")
+        self.overview_model_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.overview_model_label.setWordWrap(True)
+        provider_layout.addWidget(self.overview_model_label)
+
+        self.overview_provider_detail_label = QLabel()
+        self.overview_provider_detail_label.setObjectName("helperText")
+        self.overview_provider_detail_label.setWordWrap(True)
+        self.overview_provider_detail_label.setTextFormat(Qt.TextFormat.PlainText)
+        provider_layout.addWidget(self.overview_provider_detail_label)
+        provider_layout.addStretch()
+
+        # Card 2: Generation Lifecycle
+        self._overview_lifecycle_card, lifecycle_layout = _make_card("Generation Lifecycle")
+        life_row = QHBoxLayout()
+        life_row.setSpacing(8)
+        life_caption = QLabel("State:")
+        life_caption.setObjectName("sectionLabel")
+        self.overview_lifecycle_badge = QLabel("Idle")
+        _set_badge(self.overview_lifecycle_badge, "Idle", "neutral")
+        life_row.addWidget(life_caption)
+        life_row.addWidget(self.overview_lifecycle_badge)
+        life_row.addStretch()
+        lifecycle_layout.addLayout(life_row)
+
+        self.overview_progress_label = QLabel("No batch started yet")
+        self.overview_progress_label.setObjectName("metricValue")
+        lifecycle_layout.addWidget(self.overview_progress_label)
+
+        self.overview_progress_bar = QProgressBar()
+        self.overview_progress_bar.setRange(0, 1)
+        self.overview_progress_bar.setValue(0)
+        self.overview_progress_bar.setFormat("%v / %m committed")
+        lifecycle_layout.addWidget(self.overview_progress_bar)
+
+        self.overview_status_detail_label = QLabel("Ready")
+        self.overview_status_detail_label.setObjectName("helperText")
+        self.overview_status_detail_label.setWordWrap(True)
+        self.overview_status_detail_label.setTextFormat(Qt.TextFormat.PlainText)
+        lifecycle_layout.addWidget(self.overview_status_detail_label)
+        lifecycle_layout.addStretch()
+
+        # Card 3: Recoverable Batches
+        self._overview_resume_card, resume_layout = _make_card("Recoverable Batches")
+        self.overview_resume_headline = QLabel("Checking saved batches…")
+        self.overview_resume_headline.setObjectName("metricValue")
+        self.overview_resume_headline.setWordWrap(True)
+        resume_layout.addWidget(self.overview_resume_headline)
+
+        self.overview_resume_detail = QLabel("Inspecting local generation state.")
+        self.overview_resume_detail.setObjectName("helperText")
+        self.overview_resume_detail.setWordWrap(True)
+        self.overview_resume_detail.setTextFormat(Qt.TextFormat.PlainText)
+        resume_layout.addWidget(self.overview_resume_detail)
+        resume_layout.addStretch()
+
+        # Card 4: Generated Library & Packs
+        self._overview_library_card, library_layout = _make_card("Generated Output")
+        self.overview_cases_headline = QLabel("0 generated cases")
+        self.overview_cases_headline.setObjectName("metricValue")
+        library_layout.addWidget(self.overview_cases_headline)
+
+        self.overview_library_detail = QLabel()
+        self.overview_library_detail.setObjectName("helperText")
+        self.overview_library_detail.setWordWrap(True)
+        self.overview_library_detail.setTextFormat(Qt.TextFormat.PlainText)
+        library_layout.addWidget(self.overview_library_detail)
+        library_layout.addStretch()
+
+        layout.addLayout(self._overview_grid)
+
+        # Quick Navigation Card
+        shortcuts_card, shortcuts_layout = _make_card(
+            "Workspace Shortcuts",
+            "Jump directly to generation controls, fixed-slot packs, generated results, or provider settings.",
+        )
+        shortcuts_row = QHBoxLayout()
+        shortcuts_row.setSpacing(10)
+
+        self.overview_code_cases_btn = QPushButton("Open Code Cases")
+        _set_variant(self.overview_code_cases_btn, "primary")
+        self.overview_code_cases_btn.clicked.connect(lambda: self.navigate_to("code_cases"))
+        shortcuts_row.addWidget(self.overview_code_cases_btn)
+
+        self.overview_case_packs_btn = QPushButton("Open Case Packs")
+        self.overview_case_packs_btn.clicked.connect(lambda: self.navigate_to("case_packs"))
+        shortcuts_row.addWidget(self.overview_case_packs_btn)
+
+        self.overview_generated_btn = QPushButton("View Generated")
+        self.overview_generated_btn.clicked.connect(lambda: self.navigate_to("generated"))
+        shortcuts_row.addWidget(self.overview_generated_btn)
+
+        self.overview_settings_btn = QPushButton("Provider Settings")
+        _set_variant(self.overview_settings_btn, "subtle")
+        self.overview_settings_btn.clicked.connect(lambda: self.navigate_to("settings"))
+        shortcuts_row.addWidget(self.overview_settings_btn)
+
+        shortcuts_row.addStretch()
+        shortcuts_layout.addLayout(shortcuts_row)
+        layout.addWidget(shortcuts_card)
+
+        layout.addStretch()
+        return _wrap_scroll_page(content)
+
+    def _create_code_cases_page(self) -> QScrollArea:
+        """Create the primary Code Cases generation, progress, and resume page."""
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(16)
+
+        # Compact right-aligned provider pill in header
+        target_pill = QWidget()
+        target_pill_layout = QHBoxLayout(target_pill)
+        target_pill_layout.setContentsMargins(0, 0, 0, 0)
+        target_pill_layout.setSpacing(8)
+        self.code_cases_provider_badge = QLabel("Model: qwen · Not tested")
+        self.code_cases_provider_badge.setTextFormat(Qt.TextFormat.PlainText)
+        _set_badge(self.code_cases_provider_badge, "Model: qwen · Not tested", "neutral")
+        self.code_cases_settings_link = QPushButton("Settings")
+        _set_variant(self.code_cases_settings_link, "subtle")
+        self.code_cases_settings_link.clicked.connect(lambda: self.navigate_to("settings"))
+        target_pill_layout.addWidget(self.code_cases_provider_badge)
+        target_pill_layout.addWidget(self.code_cases_settings_link)
+
+        header, _ = _make_page_header(
+            "Code Cases",
+            "Configure small benchmark batches, monitor committed progress, and safely stop or resume runs.",
+            right_widget=target_pill,
+        )
+        layout.addWidget(header)
+
+        # Prominent Generation Controls & Progress card at the top
+        self.progress_group, progress_layout = _make_card("Generation Control & Progress")
+
+        lifecycle_row = QHBoxLayout()
+        lifecycle_row.setSpacing(12)
+        self.lifecycle_badge = QLabel("Idle")
+        _set_badge(self.lifecycle_badge, "Idle", "neutral")
+        lifecycle_row.addWidget(self.lifecycle_badge)
+
+        self.committed_metric_label = QLabel("Committed: 0")
+        self.committed_metric_label.setObjectName("sectionLabel")
+        self.requested_metric_label = QLabel("Requested: —")
+        self.requested_metric_label.setObjectName("helperText")
+        self.remaining_metric_label = QLabel("Remaining: —")
+        self.remaining_metric_label.setObjectName("helperText")
+        lifecycle_row.addWidget(self.committed_metric_label)
+        lifecycle_row.addWidget(self.requested_metric_label)
+        lifecycle_row.addWidget(self.remaining_metric_label)
+        lifecycle_row.addStretch()
+        progress_layout.addLayout(lifecycle_row)
+
         self.progress_bar = QProgressBar()
         self.progress_bar.setValue(0)
         self.progress_bar.setTextVisible(True)
         self.progress_bar.setFormat("%v / %m committed")
         progress_layout.addWidget(self.progress_bar)
-        
+
         self.status_label = QLabel("Ready")
+        self.status_label.setObjectName("helperText")
         self.status_label.setWordWrap(True)
         progress_layout.addWidget(self.status_label)
-        
-        self.cancel_btn = QPushButton("Cancel")
+
+        actions_row = QHBoxLayout()
+        actions_row.setSpacing(10)
+        self.generate_btn = QPushButton("Start New Batch")
+        _set_variant(self.generate_btn, "primary")
+        self.generate_btn.setMinimumHeight(38)
+        self.generate_btn.clicked.connect(self._start_generation)
+        actions_row.addWidget(self.generate_btn)
+
+        self.cancel_btn = QPushButton("Stop")
+        _set_variant(self.cancel_btn, "danger")
+        self.cancel_btn.setMinimumHeight(38)
+        self.cancel_btn.setToolTip(
+            "Stop local generation and interrupt the active HTTP request at the earliest safe boundary."
+        )
         self.cancel_btn.clicked.connect(self._cancel_generation)
         self.cancel_btn.setEnabled(False)
-        progress_layout.addWidget(self.cancel_btn)
-        
-        layout.addWidget(self.progress_group)
-        
+        actions_row.addWidget(self.cancel_btn)
+        actions_row.addStretch()
+        progress_layout.addLayout(actions_row)
+        progress_layout.addStretch()
+
+        # Distinct Recoverable Batches card
+        self._code_cases_resume_card, resume_layout = _make_card(
+            "Recoverable Batches",
+            "Resume an interrupted or failed batch from its committed progress without overwriting completed cases.",
+        )
+        resume_row = QHBoxLayout()
+        resume_row.setSpacing(10)
+        self.resume_combo = QComboBox()
+        self.resume_combo.setAccessibleName("Saved generation batch")
+        self.resume_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.resume_combo.setMinimumContentsLength(24)
+        self.resume_combo.currentIndexChanged.connect(self._update_resume_control)
+        resume_row.addWidget(self.resume_combo, 1)
+
+        self.resume_btn = QPushButton("Resume Batch")
+        _set_variant(self.resume_btn, "resume")
+        self.resume_btn.setEnabled(False)
+        self.resume_btn.clicked.connect(self._resume_generation)
+        resume_row.addWidget(self.resume_btn)
+
+        self.refresh_resume_btn = QPushButton("Refresh Batches")
+        _set_variant(self.refresh_resume_btn, "subtle")
+        self.refresh_resume_btn.clicked.connect(self._refresh_resume_runs)
+        resume_row.addWidget(self.refresh_resume_btn)
+        resume_layout.addLayout(resume_row)
+
+        self.resume_status = QLabel()
+        self.resume_status.setObjectName("statusSurface")
+        self.resume_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.resume_status.setWordWrap(True)
+        resume_layout.addWidget(self.resume_status)
+        resume_layout.addStretch()
+
+        self._code_cases_settings_card = self._create_settings_group()
+        self._code_cases_distribution_card = self._create_distribution_group()
+
+        # Responsive multi-card grid (1->2->3 columns across compact/wide/ultrawide)
+        self._code_cases_grid = QGridLayout()
+        self._code_cases_grid.setHorizontalSpacing(14)
+        self._code_cases_grid.setVerticalSpacing(14)
+        layout.addLayout(self._code_cases_grid)
+
         layout.addStretch()
-        
-        return widget
-    
-    def _create_provider_group(self) -> QGroupBox:
-        """Create the provider configuration group."""
-        group = QGroupBox("Model / Provider Configuration")
-        layout = QFormLayout(group)
-        
-        # Base URL
-        self.base_url_input = QLineEdit(str(self._settings.get("base_url") or DEFAULT_BASE_URL))
-        self.base_url_input.setPlaceholderText(DEFAULT_BASE_URL)
-        self.base_url_input.textChanged.connect(self._on_base_url_changed)
-        self.base_url_input.editingFinished.connect(self._on_base_url_editing_finished)
-        layout.addRow("API Endpoint:", self.base_url_input)
-        
-        # Model
-        self.model_input = QLineEdit(str(self._settings.get("model") or "qwen"))
-        self.model_input.setPlaceholderText("qwen")
-        layout.addRow("Model ID:", self.model_input)
+        return _wrap_scroll_page(content)
 
-        # Direct graphical secret entry keeps normal users from needing to
-        # configure an environment variable. Remembered credentials are stored
-        # only in a verified OS credential store, never in settings.json.
-        api_key_row = QWidget()
-        api_key_layout = QHBoxLayout(api_key_row)
-        api_key_layout.setContentsMargins(0, 0, 0, 0)
-        self.api_key_input = QLineEdit()
-        self.api_key_input.setEchoMode(QLineEdit.Password)
-        self.api_key_input.setClearButtonEnabled(True)
-        self.api_key_input.setPlaceholderText("Optional API key")
-        self.api_key_input.textChanged.connect(self._update_credential_status_ui)
-        self.toggle_api_key_btn = QPushButton("Show")
-        self.toggle_api_key_btn.setCheckable(True)
-        self.toggle_api_key_btn.setAccessibleName("Show or hide API key")
-        self.toggle_api_key_btn.toggled.connect(self._toggle_api_key_visibility)
-        api_key_layout.addWidget(self.api_key_input, 1)
-        api_key_layout.addWidget(self.toggle_api_key_btn)
-        layout.addRow("API Key:", api_key_row)
+    def _create_settings_group(self) -> QFrame:
+        """Create the batch configuration, scope, and output location card."""
+        card, card_layout = _make_card(
+            "Batch Configuration",
+            "Target count, language/difficulty scope, retry limit, and output destination.",
+        )
+        layout = QFormLayout()
+        layout.setHorizontalSpacing(12)
+        layout.setVerticalSpacing(10)
 
-        credential_controls_row = QWidget()
-        credential_controls_layout = QHBoxLayout(credential_controls_row)
-        credential_controls_layout.setContentsMargins(0, 0, 0, 0)
-        self.remember_api_key_cb = QCheckBox("Remember API key")
-        self.remember_api_key_cb.setToolTip(
-            "Save the API key securely in your native OS credential store for this endpoint. "
-            "API keys are never saved in plaintext settings."
-        )
-        self.remember_api_key_cb.toggled.connect(self._update_credential_status_ui)
-        self.forget_api_key_btn = QPushButton("Forget Saved Key")
-        self.forget_api_key_btn.setEnabled(False)
-        self.forget_api_key_btn.setToolTip(
-            "Remove the saved API key for the current endpoint from your OS credential store."
-        )
-        self.forget_api_key_btn.clicked.connect(self._forget_saved_api_key)
-        credential_controls_layout.addWidget(self.remember_api_key_cb)
-        credential_controls_layout.addStretch()
-        credential_controls_layout.addWidget(self.forget_api_key_btn)
-        layout.addRow("", credential_controls_row)
+        # Number of cases
+        count_row = QWidget()
+        count_layout = QHBoxLayout(count_row)
+        count_layout.setContentsMargins(0, 0, 0, 0)
+        count_layout.setSpacing(10)
+        self.count_spin = QSpinBox()
+        self.count_spin.setRange(1, 100)
+        self.count_spin.setValue(self._settings.get("count", 10))
+        self.count_spin.setMinimumWidth(96)
+        self.count_spin.setMaximumWidth(116)
+        count_hint = QLabel("Practical small batches (e.g. 5–20) work best.")
+        count_hint.setObjectName("mutedText")
+        count_hint.setWordWrap(True)
+        count_layout.addWidget(self.count_spin)
+        count_layout.addWidget(count_hint, 1)
+        layout.addRow("Number of Cases:", count_row)
 
-        self.credential_status_label = QLabel()
-        self.credential_status_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.credential_status_label.setWordWrap(True)
-        self.credential_status_label.setStyleSheet("color: #555555;")
-        layout.addRow("Credential:", self.credential_status_label)
-        
-        # API Key Env
-        self.api_key_env_input = QLineEdit(str(self._settings.get("api_key_env") or ""))
-        self.api_key_env_input.setPlaceholderText("OPENAI_API_KEY (optional)")
-        self.api_key_env_input.textChanged.connect(self._update_credential_status_ui)
-        layout.addRow("API Key Env Var:", self.api_key_env_input)
-        
-        # Save Configuration and Test Connection buttons
-        provider_actions_row = QWidget()
-        provider_actions_layout = QHBoxLayout(provider_actions_row)
-        provider_actions_layout.setContentsMargins(0, 0, 0, 0)
-        self.save_provider_settings_btn = QPushButton("Save Configuration")
-        self.save_provider_settings_btn.setToolTip(
-            "Save provider settings and, if Remember API key is enabled, store or replace the API key securely."
+        # Max retries
+        self.retries_spin = QSpinBox()
+        self.retries_spin.setRange(1, 20)
+        self.retries_spin.setValue(self._settings.get("max_retries", 5))
+        self.retries_spin.setMinimumWidth(96)
+        self.retries_spin.setMaximumWidth(116)
+        self.retries_spin.valueChanged.connect(self._sync_overview_and_headers)
+        layout.addRow("Max Retries:", self.retries_spin)
+
+        # Difficulties
+        diff_widget = QWidget()
+        diff_layout = QHBoxLayout(diff_widget)
+        diff_layout.setContentsMargins(0, 0, 0, 0)
+        diff_layout.setSpacing(14)
+        self.diff_easy_cb = QCheckBox("Easy")
+        self.diff_medium_cb = QCheckBox("Medium")
+        self.diff_hard_cb = QCheckBox("Hard")
+
+        diffs = self._settings.get("difficulties", ["easy", "medium", "hard"])
+        self.diff_easy_cb.setChecked("easy" in diffs)
+        self.diff_medium_cb.setChecked("medium" in diffs)
+        self.diff_hard_cb.setChecked("hard" in diffs)
+
+        diff_layout.addWidget(self.diff_easy_cb)
+        diff_layout.addWidget(self.diff_medium_cb)
+        diff_layout.addWidget(self.diff_hard_cb)
+        diff_layout.addStretch()
+        layout.addRow("Difficulties:", diff_widget)
+
+        # Output directory
+        output_widget = QWidget()
+        output_layout = QHBoxLayout(output_widget)
+        output_layout.setContentsMargins(0, 0, 0, 0)
+        output_layout.setSpacing(8)
+        self.output_dir_input = QLineEdit(self._settings.get("output_dir", "./generated_tests"))
+        self.output_dir_input.textChanged.connect(self._sync_overview_and_headers)
+        output_btn = QPushButton("Browse...")
+        _set_variant(output_btn, "subtle")
+        output_btn.clicked.connect(self._browse_output_dir)
+        output_layout.addWidget(self.output_dir_input, 1)
+        output_layout.addWidget(output_btn)
+        layout.addRow("Output Folder:", output_widget)
+
+        # Languages
+        lang_col = QWidget()
+        lang_layout = QVBoxLayout(lang_col)
+        lang_layout.setContentsMargins(0, 0, 0, 0)
+        lang_layout.setSpacing(4)
+        self.language_list = QListWidget()
+        self.language_list.setSelectionMode(QAbstractItemView.MultiSelection)
+        self.language_list.setUniformItemSizes(True)
+        self.language_list.setSpacing(2)
+        self.language_list.setMaximumHeight(140)
+        self.language_list.setMinimumHeight(105)
+        language_row_height = max(26, self.language_list.fontMetrics().height() + 10)
+        for lang in LANGUAGES:
+            item = QListWidgetItem(lang)
+            item.setSizeHint(QSize(0, language_row_height))
+            self.language_list.addItem(item)
+            if lang in self._settings.get("languages", []):
+                item.setSelected(True)
+        lang_hint = QLabel("Leave unselected to include all supported languages.")
+        lang_hint.setObjectName("mutedText")
+        lang_layout.addWidget(self.language_list)
+        lang_layout.addWidget(lang_hint)
+        layout.addRow("Languages:", lang_col)
+
+        card_layout.addLayout(layout)
+        return card
+
+    def _create_distribution_group(self) -> QFrame:
+        """Create the expected conclusion distribution card."""
+        card, card_layout = _make_card(
+            "Expected Result Distribution",
+            "Target mix of defect and non-defect benchmark conclusions.",
         )
-        self.save_provider_settings_btn.clicked.connect(self._save_provider_settings)
-        self.test_connection_btn = QPushButton("Test Connection")
-        self.test_connection_btn.clicked.connect(self._test_connection)
-        provider_actions_layout.addWidget(self.save_provider_settings_btn)
-        provider_actions_layout.addWidget(self.test_connection_btn)
-        layout.addRow("", provider_actions_row)
-        
-        # Connection status
-        self.connection_status = QLabel("Not tested")
-        self.connection_status.setStyleSheet("color: gray;")
-        layout.addRow("Status:", self.connection_status)
+        layout = QFormLayout()
+        layout.setHorizontalSpacing(12)
+        layout.setVerticalSpacing(10)
+
+        def make_ratio_spin(setting_key: str, default_ratio: float) -> QSpinBox:
+            spin = QSpinBox()
+            spin.setRange(0, 100)
+            spin.setValue(int(round(self._settings.get(setting_key, default_ratio) * 100)))
+            spin.setSuffix("%")
+            spin.setMinimumWidth(96)
+            spin.setMaximumWidth(136)
+            spin.valueChanged.connect(self._update_distribution_summary)
+            return spin
+
+        self.bug_ratio_spin = make_ratio_spin("conclusion_bug", 0.40)
+        layout.addRow("Concrete Defect:", self.bug_ratio_spin)
+
+        self.correct_ratio_spin = make_ratio_spin("conclusion_correct", 0.30)
+        layout.addRow("Correct / Handled:", self.correct_ratio_spin)
+
+        self.unsupported_ratio_spin = make_ratio_spin("conclusion_unsupported", 0.15)
+        layout.addRow("Unsupported Evidence:", self.unsupported_ratio_spin)
+
+        self.needs_context_ratio_spin = make_ratio_spin("conclusion_needs_context", 0.10)
+        layout.addRow("Needs Context:", self.needs_context_ratio_spin)
+
+        self.intentional_ratio_spin = make_ratio_spin("conclusion_intentional", 0.05)
+        layout.addRow("Intentional Behavior:", self.intentional_ratio_spin)
+
+        card_layout.addLayout(layout)
+
+        self.distribution_total_label = QLabel()
+        self.distribution_total_label.setObjectName("helperText")
+        self.distribution_total_label.setWordWrap(True)
+        card_layout.addWidget(self.distribution_total_label)
+        card_layout.addStretch()
+        self._update_distribution_summary()
+        return card
+
+    def _update_distribution_summary(self):
+        total = (
+            self.bug_ratio_spin.value()
+            + self.correct_ratio_spin.value()
+            + self.unsupported_ratio_spin.value()
+            + self.needs_context_ratio_spin.value()
+            + self.intentional_ratio_spin.value()
+        )
+        if total == 0:
+            self.distribution_total_label.setText(
+                "Total: 0% — set at least one conclusion weight above 0%."
+            )
+        elif total == 100:
+            self.distribution_total_label.setText("Total: 100% (exact proportions).")
+        else:
+            self.distribution_total_label.setText(
+                f"Total: {total}% (automatically normalized when generating)."
+            )
+
+    def _create_case_packs_page(self) -> QScrollArea:
+        """Create the dedicated Built-in Evaluation Packs page."""
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(16)
+
+        header, _ = _make_page_header(
+            "Case Packs",
+            "Generate, preview, and export fixed-slot evaluation packs with deterministic rubrics.",
+        )
+        layout.addWidget(header)
+
+        pack_card, pack_layout = _make_card(
+            "Built-in Evaluation Pack",
+            "Fixed-slot evaluation packs are distinct from open-ended Code Cases and always generate a complete frozen set.",
+        )
+
+        form = QFormLayout()
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(10)
+        self.builtin_pack_combo = QComboBox()
+        self.builtin_pack_combo.setAccessibleName("Built-in evaluation pack")
+        self.builtin_pack_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.builtin_pack_combo.setMinimumContentsLength(24)
+        for pack in get_builtin_evaluation_packs():
+            self.builtin_pack_combo.addItem(pack.title, pack.pack_id)
+        form.addRow("Evaluation Pack:", self.builtin_pack_combo)
+        pack_layout.addLayout(form)
+
+        self.builtin_pack_description = QLabel(
+            "12 independently-run contested-status cases.\n"
+            "Facts and rubrics are fixed; presentation is generated by the configured model."
+        )
+        self.builtin_pack_description.setObjectName("statusSurface")
+        self.builtin_pack_description.setWordWrap(True)
+        pack_layout.addWidget(self.builtin_pack_description)
+
+        self.pack_target_hint_label = QLabel()
+        self.pack_target_hint_label.setObjectName("helperText")
+        self.pack_target_hint_label.setWordWrap(True)
+        self.pack_target_hint_label.setTextFormat(Qt.TextFormat.PlainText)
+        pack_layout.addWidget(self.pack_target_hint_label)
+
+        pack_actions = QHBoxLayout()
+        pack_actions.setSpacing(10)
+        self.generate_pack_button = QPushButton("Generate Pack")
+        _set_variant(self.generate_pack_button, "primary")
+        self.generate_pack_button.clicked.connect(self._generate_selected_pack)
+        pack_actions.addWidget(self.generate_pack_button)
+
+        self.preview_pack_button = QPushButton("Preview Pack")
+        self.preview_pack_button.clicked.connect(self._preview_frozen_pack)
+        self.preview_pack_button.setEnabled(False)
+        pack_actions.addWidget(self.preview_pack_button)
+
+        self.export_pack_button = QPushButton("Export Frozen Pack")
+        self.export_pack_button.clicked.connect(self._export_frozen_pack)
+        self.export_pack_button.setEnabled(False)
+        pack_actions.addWidget(self.export_pack_button)
+        pack_actions.addStretch()
+        pack_layout.addLayout(pack_actions)
+        pack_layout.addStretch()
+
+        self._case_packs_select_card = pack_card
+        self._case_packs_progress_card, progress_layout = _make_card("Pack Generation Progress")
+        self.pack_progress_bar = QProgressBar()
+        self.pack_progress_bar.setRange(0, 12)
+        self.pack_progress_bar.setValue(0)
+        self.pack_progress_bar.setTextVisible(True)
+        self.pack_progress_bar.setFormat("%v / %m slots")
+        progress_layout.addWidget(self.pack_progress_bar)
+
+        self.pack_status_label = QLabel("No frozen pack")
+        self.pack_status_label.setObjectName("helperText")
+        self.pack_status_label.setWordWrap(True)
+        progress_layout.addWidget(self.pack_status_label)
+        progress_layout.addStretch()
+
+        self._case_packs_grid = QGridLayout()
+        self._case_packs_grid.setHorizontalSpacing(14)
+        self._case_packs_grid.setVerticalSpacing(14)
+        layout.addLayout(self._case_packs_grid)
+
+        # Keep concise aliases for callers that refer to controls by role.
+        self.pack_selector = self.builtin_pack_combo
+        self.generate_pack_btn = self.generate_pack_button
+        self.preview_pack_btn = self.preview_pack_button
+        self.export_pack_btn = self.export_pack_button
+
+        layout.addStretch()
+        return _wrap_scroll_page(content)
+
+    def _create_generated_page(self) -> QWidget:
+        """Create the Generated cases inspection and verification page."""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(14)
+
+        self.generated_count_badge = QLabel("0 cases")
+        _set_badge(self.generated_count_badge, "0 cases", "neutral")
+
+        header, self.generated_cases_label = _make_page_header(
+            "Generated Cases",
+            "Review committed cases, open Markdown previews, and verify saved file locations.",
+            right_widget=self.generated_count_badge,
+        )
+        layout.addWidget(header)
+
+        self.generated_output_location_label = QLabel()
+        self.generated_output_location_label.setObjectName("mutedText")
+        self.generated_output_location_label.setWordWrap(True)
+        self.generated_output_location_label.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.generated_output_location_label)
+
+        # Helpful empty-state banner when no cases are loaded yet
+        self.generated_empty_card = QFrame()
+        self.generated_empty_card.setObjectName("emptyStateCard")
+        empty_layout = QHBoxLayout(self.generated_empty_card)
+        empty_layout.setContentsMargins(16, 12, 16, 12)
+        empty_layout.setSpacing(12)
+        self.generated_empty_label = QLabel(
+            "No generated cases in this session yet. Start or resume a batch in Code Cases to populate this table."
+        )
+        self.generated_empty_label.setObjectName("helperText")
+        self.generated_empty_label.setWordWrap(True)
+        empty_go_btn = QPushButton("Go to Code Cases")
+        _set_variant(empty_go_btn, "subtle")
+        empty_go_btn.clicked.connect(lambda: self.navigate_to("code_cases"))
+        empty_layout.addWidget(self.generated_empty_label, 1)
+        empty_layout.addWidget(empty_go_btn)
+        layout.addWidget(self.generated_empty_card)
+
+        # Cases table
+        self.cases_table = QTableWidget()
+        self.cases_table.setColumnCount(7)
+        self.cases_table.setHorizontalHeaderLabels([
+            "#", "Title", "Language", "Domain", "Difficulty", "Result Type", "Status"
+        ])
+        header_view = self.cases_table.horizontalHeader()
+        header_view.setMinimumSectionSize(44)
+        header_view.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.cases_table.setColumnWidth(0, 48)
+        header_view.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        for col in (2, 3, 4, 5, 6):
+            header_view.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        self.cases_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.cases_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.cases_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.cases_table.setAlternatingRowColors(True)
+        self.cases_table.setShowGrid(False)
+        self.cases_table.verticalHeader().setVisible(False)
+        self.cases_table.verticalHeader().setDefaultSectionSize(34)
+        self.cases_table.cellDoubleClicked.connect(lambda _row, _col: self._preview_selected())
+        table_model = self.cases_table.model()
+        table_model.rowsInserted.connect(self._update_generated_empty_state)
+        table_model.rowsRemoved.connect(self._update_generated_empty_state)
+        table_model.modelReset.connect(self._update_generated_empty_state)
+        layout.addWidget(self.cases_table, stretch=1)
+
+        # Action buttons row
+        btn_layout = QHBoxLayout()
+        btn_layout.setSpacing(10)
+        self.action_button_layout = btn_layout
+
+        self.preview_btn = QPushButton("Preview")
+        _set_variant(self.preview_btn, "primary")
+        self.preview_btn.clicked.connect(self._preview_selected)
+        btn_layout.addWidget(self.preview_btn)
+
+        self.regenerate_btn = QPushButton("Regenerate")
+        _set_variant(self.regenerate_btn, "subtle")
+        self.regenerate_btn.clicked.connect(self._regenerate_selected)
+        btn_layout.addWidget(self.regenerate_btn)
+
+        self.delete_btn = QPushButton("Delete")
+        _set_variant(self.delete_btn, "danger")
+        self.delete_btn.setToolTip(
+            "Remove selected case rows from this list without deleting the saved .md files."
+        )
+        self.delete_btn.clicked.connect(self._delete_selected)
+        btn_layout.addWidget(self.delete_btn)
+
+        btn_layout.addStretch()
+
+        self.save_selected_btn = QPushButton("Save Selected")
+        self.save_selected_btn.clicked.connect(self._save_selected)
+        btn_layout.addWidget(self.save_selected_btn)
+
+        self.save_all_btn = QPushButton("Save All")
+        self.save_all_btn.clicked.connect(self._save_all)
+        btn_layout.addWidget(self.save_all_btn)
+
+        layout.addLayout(btn_layout)
+        self._update_generated_empty_state()
+        return page
+
+    def _create_settings_page(self) -> QScrollArea:
+        """Create the grouped Provider, Credential, and Inference Settings page."""
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(16)
+
+        header, _ = _make_page_header(
+            "Settings",
+            "Configure your model provider endpoint, OS-backed API key storage, and inference budgets.",
+        )
+        layout.addWidget(header)
+
+        # Card 1: Provider Connection
+        self._settings_conn_card, conn_layout = _make_card(
+            "Provider Connection",
+            "Select a request profile, endpoint URL, and model identifier, then test connectivity.",
+        )
+        conn_form = QFormLayout()
+        conn_form.setHorizontalSpacing(14)
+        conn_form.setVerticalSpacing(10)
 
         self.provider_profile_combo = QComboBox()
         self.provider_profile_combo.addItem("Generic OpenAI-compatible", "openai-compatible")
@@ -669,7 +1504,109 @@ class CaseForgeWindow(QMainWindow):
         self.provider_profile_combo.setToolTip(
             "Select Strata only for a Strata endpoint and a model that supports these reasoning controls."
         )
-        layout.addRow("Request Profile:", self.provider_profile_combo)
+        self.provider_profile_combo.currentIndexChanged.connect(self._on_provider_profile_changed)
+        conn_form.addRow("Request Profile:", self.provider_profile_combo)
+
+        self.base_url_input = QLineEdit(str(self._settings.get("base_url") or DEFAULT_BASE_URL))
+        self.base_url_input.setPlaceholderText(DEFAULT_BASE_URL)
+        self.base_url_input.textChanged.connect(self._on_base_url_changed)
+        self.base_url_input.editingFinished.connect(self._on_base_url_editing_finished)
+        conn_form.addRow("API Endpoint:", self.base_url_input)
+
+        self.model_input = QLineEdit(str(self._settings.get("model") or "qwen"))
+        self.model_input.setPlaceholderText("qwen")
+        self.model_input.textChanged.connect(self._mark_connection_untested)
+        conn_form.addRow("Model ID:", self.model_input)
+
+        conn_action_row = QWidget()
+        conn_action_layout = QHBoxLayout(conn_action_row)
+        conn_action_layout.setContentsMargins(0, 2, 0, 0)
+        conn_action_layout.setSpacing(12)
+        self.test_connection_btn = QPushButton("Test Connection")
+        self.test_connection_btn.clicked.connect(self._test_connection)
+        self.connection_status = QLabel("Not tested")
+        _set_badge(self.connection_status, "Not tested", "neutral")
+        conn_action_layout.addWidget(self.test_connection_btn)
+        conn_action_layout.addWidget(self.connection_status)
+        conn_action_layout.addStretch()
+        conn_form.addRow("Connection:", conn_action_row)
+
+        conn_layout.addLayout(conn_form)
+        conn_layout.addStretch()
+
+        # Card 2: Credentials & Secure Storage
+        self._settings_cred_card, cred_layout = _make_card(
+            "Credentials & Secure Storage",
+            "Precedence: Unsaved session key → Remembered OS vault key (endpoint-scoped) → "
+            "Environment variable → Unauthenticated. Keys are never stored in settings.json.",
+        )
+        cred_form = QFormLayout()
+        cred_form.setHorizontalSpacing(14)
+        cred_form.setVerticalSpacing(10)
+
+        api_key_row = QWidget()
+        api_key_layout = QHBoxLayout(api_key_row)
+        api_key_layout.setContentsMargins(0, 0, 0, 0)
+        api_key_layout.setSpacing(8)
+        self.api_key_input = QLineEdit()
+        self.api_key_input.setEchoMode(QLineEdit.Password)
+        self.api_key_input.setClearButtonEnabled(True)
+        self.api_key_input.setPlaceholderText("Optional API key")
+        self.api_key_input.textChanged.connect(self._on_credential_inputs_changed)
+        self.toggle_api_key_btn = QPushButton("Show")
+        _set_variant(self.toggle_api_key_btn, "subtle")
+        self.toggle_api_key_btn.setCheckable(True)
+        self.toggle_api_key_btn.setAccessibleName("Show or hide API key")
+        self.toggle_api_key_btn.toggled.connect(self._toggle_api_key_visibility)
+        api_key_layout.addWidget(self.api_key_input, 1)
+        api_key_layout.addWidget(self.toggle_api_key_btn)
+        cred_form.addRow("API Key:", api_key_row)
+
+        credential_controls_row = QWidget()
+        credential_controls_layout = QHBoxLayout(credential_controls_row)
+        credential_controls_layout.setContentsMargins(0, 0, 0, 0)
+        credential_controls_layout.setSpacing(12)
+        self.remember_api_key_cb = QCheckBox("Remember API key")
+        self.remember_api_key_cb.setToolTip(
+            "Save the API key securely in your native OS credential store for this endpoint. "
+            "API keys are never saved in plaintext settings."
+        )
+        self.remember_api_key_cb.toggled.connect(self._update_credential_status_ui)
+        self.forget_api_key_btn = QPushButton("Forget Saved Key")
+        _set_variant(self.forget_api_key_btn, "danger")
+        self.forget_api_key_btn.setEnabled(False)
+        self.forget_api_key_btn.setToolTip(
+            "Remove the saved API key for the current endpoint from your OS credential store."
+        )
+        self.forget_api_key_btn.clicked.connect(self._forget_saved_api_key)
+        credential_controls_layout.addWidget(self.remember_api_key_cb)
+        credential_controls_layout.addStretch()
+        credential_controls_layout.addWidget(self.forget_api_key_btn)
+        cred_form.addRow("", credential_controls_row)
+
+        self.credential_status_label = QLabel()
+        self.credential_status_label.setObjectName("statusSurface")
+        self.credential_status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.credential_status_label.setWordWrap(True)
+        cred_form.addRow("Credential Status:", self.credential_status_label)
+
+        self.api_key_env_input = QLineEdit(str(self._settings.get("api_key_env") or ""))
+        self.api_key_env_input.setPlaceholderText("OPENAI_API_KEY (optional)")
+        self.api_key_env_input.textChanged.connect(self._on_credential_inputs_changed)
+        cred_form.addRow("API Key Env Var:", self.api_key_env_input)
+
+        cred_layout.addLayout(cred_form)
+        cred_layout.addStretch()
+
+        # Card 3: Inference & Reasoning Controls
+        self._settings_inf_card, inf_layout = _make_card(
+            "Inference & Reasoning Controls",
+            "Reasoning overrides and provider-default output apply to the Strata profile. "
+            "Generic OpenAI-compatible endpoints use provider-default reasoning and an explicit output token limit.",
+        )
+        inf_form = QFormLayout()
+        inf_form.setHorizontalSpacing(14)
+        inf_form.setVerticalSpacing(10)
 
         self.reasoning_effort_combo = QComboBox()
         for label, value in (
@@ -683,179 +1620,470 @@ class CaseForgeWindow(QMainWindow):
             "Strata reasoning effort for compatible models. Provider Default omits the override. "
             "On Qwen, Strata treats High and XHigh alike."
         )
-        layout.addRow("Reasoning Effort:", self.reasoning_effort_combo)
+        self.reasoning_effort_combo.currentIndexChanged.connect(self._on_reasoning_effort_changed)
+        inf_form.addRow("Reasoning Effort:", self.reasoning_effort_combo)
 
-        def budget_field(setting, tooltip):
+        def token_dropdown(setting, accessible_name, tooltip):
             value = self._settings[setting]
-            field = QLineEdit("" if value is None else str(value))
-            field.setPlaceholderText("Provider Default")
-            field.setToolTip(tooltip)
-            return field
+            combo = QComboBox()
+            combo.setEditable(True)
+            combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+            combo.setAccessibleName(accessible_name)
+            combo.setToolTip(tooltip)
+            editor = combo.lineEdit()
+            editor.setPlaceholderText("Provider Default")
+            editor.setToolTip(tooltip)
+            editor.setText("" if value is None else str(value))
+            editor.textChanged.connect(self._clear_settings_feedback)
+            combo.activated.connect(
+                lambda idx, box=combo: self._on_token_preset_activated(box, idx)
+            )
+            return combo, editor
 
-        self.thinking_budget_input = budget_field(
+        self.thinking_budget_combo, self.thinking_budget_input = token_dropdown(
             "reasoning_budget_tokens",
-            "Strata token budget for internal reasoning. Blank uses the provider default. "
-            "Zero removes the thinking cap. Use reasoning effort Off to turn thinking off.",
+            "Thinking budget tokens",
+            "Strata token budget for internal reasoning. Select a preset or type a custom whole number. "
+            "Blank or Provider Default omits the override; zero removes the thinking cap.",
         )
-        layout.addRow("Thinking Budget:", self.thinking_budget_input)
-        self.max_output_tokens_input = budget_field(
+        inf_form.addRow("Thinking Budget:", self.thinking_budget_combo)
+
+        self.max_output_tokens_combo, self.max_output_tokens_input = token_dropdown(
             "max_tokens",
-            "Total output per software case request. On Strata it includes reasoning and answer tokens. "
-            "Blank uses Strata's default. Context capacity is the model's separate limit on the prompt and output.",
+            "Maximum output tokens",
+            "Total output per software case request. Select a preset or type a custom whole number. "
+            "On Strata it includes reasoning and answer tokens and allows Provider Default.",
         )
-        layout.addRow("Maximum Output Tokens:", self.max_output_tokens_input)
-        
-        return group
-    
-    def _create_settings_group(self) -> QGroupBox:
-        """Create the generation settings group."""
-        group = QGroupBox("Generation Settings")
-        layout = QFormLayout(group)
-        
-        # Number of cases
-        self.count_spin = QSpinBox()
-        self.count_spin.setRange(1, 100)
-        self.count_spin.setValue(self._settings.get("count", 10))
-        layout.addRow("Number of Cases:", self.count_spin)
-        
-        # Languages
-        self.language_list = QListWidget()
-        self.language_list.setSelectionMode(QAbstractItemView.MultiSelection)
-        self.language_list.setMaximumHeight(150)
-        for lang in LANGUAGES:
-            item = QListWidgetItem(lang)
-            self.language_list.addItem(item)
-            if lang in self._settings.get("languages", []):
-                item.setSelected(True)
-        layout.addRow("Languages:", self.language_list)
-        
-        # Difficulties
-        diff_widget = QWidget()
-        diff_layout = QHBoxLayout(diff_widget)
-        diff_layout.setContentsMargins(0, 0, 0, 0)
-        self.diff_easy_cb = QCheckBox("Easy")
-        self.diff_medium_cb = QCheckBox("Medium")
-        self.diff_hard_cb = QCheckBox("Hard")
-        
-        diffs = self._settings.get("difficulties", ["easy", "medium", "hard"])
-        self.diff_easy_cb.setChecked("easy" in diffs)
-        self.diff_medium_cb.setChecked("medium" in diffs)
-        self.diff_hard_cb.setChecked("hard" in diffs)
-        
-        diff_layout.addWidget(self.diff_easy_cb)
-        diff_layout.addWidget(self.diff_medium_cb)
-        diff_layout.addWidget(self.diff_hard_cb)
-        layout.addRow("Difficulties:", diff_widget)
-        
-        # Max retries
-        self.retries_spin = QSpinBox()
-        self.retries_spin.setRange(1, 20)
-        self.retries_spin.setValue(self._settings.get("max_retries", 5))
-        layout.addRow("Max Retries:", self.retries_spin)
-        
-        # Output directory
-        output_widget = QWidget()
-        output_layout = QHBoxLayout(output_widget)
-        output_layout.setContentsMargins(0, 0, 0, 0)
-        self.output_dir_input = QLineEdit(self._settings.get("output_dir", "./generated_tests"))
-        output_btn = QPushButton("Browse...")
-        output_btn.clicked.connect(self._browse_output_dir)
-        output_layout.addWidget(self.output_dir_input)
-        output_layout.addWidget(output_btn)
-        layout.addRow("Output Folder:", output_widget)
-        
-        return group
-    
-    def _create_distribution_group(self) -> QGroupBox:
-        """Create the conclusion distribution group."""
-        group = QGroupBox("Expected Result Distribution")
-        layout = QFormLayout(group)
-        
-        # BUG ratio
-        self.bug_ratio_spin = QSpinBox()
-        self.bug_ratio_spin.setRange(0, 100)
-        self.bug_ratio_spin.setValue(int(self._settings.get("conclusion_bug", 40) * 100))
-        self.bug_ratio_spin.setSuffix("%")
-        layout.addRow("Concrete Defect:", self.bug_ratio_spin)
-        
-        # CORRECT ratio
-        self.correct_ratio_spin = QSpinBox()
-        self.correct_ratio_spin.setRange(0, 100)
-        self.correct_ratio_spin.setValue(int(self._settings.get("conclusion_correct", 30) * 100))
-        self.correct_ratio_spin.setSuffix("%")
-        layout.addRow("Correct / Handled:", self.correct_ratio_spin)
-        
-        # UNSUPPORTED ratio
-        self.unsupported_ratio_spin = QSpinBox()
-        self.unsupported_ratio_spin.setRange(0, 100)
-        self.unsupported_ratio_spin.setValue(int(self._settings.get("conclusion_unsupported", 15) * 100))
-        self.unsupported_ratio_spin.setSuffix("%")
-        layout.addRow("Unsupported Evidence:", self.unsupported_ratio_spin)
-        
-        # NEEDS_CONTEXT ratio
-        self.needs_context_ratio_spin = QSpinBox()
-        self.needs_context_ratio_spin.setRange(0, 100)
-        self.needs_context_ratio_spin.setValue(int(self._settings.get("conclusion_needs_context", 10) * 100))
-        self.needs_context_ratio_spin.setSuffix("%")
-        layout.addRow("Needs Context:", self.needs_context_ratio_spin)
-        
-        # INTENTIONAL ratio
-        self.intentional_ratio_spin = QSpinBox()
-        self.intentional_ratio_spin.setRange(0, 100)
-        self.intentional_ratio_spin.setValue(int(self._settings.get("conclusion_intentional", 5) * 100))
-        self.intentional_ratio_spin.setSuffix("%")
-        layout.addRow("Intentional Behavior:", self.intentional_ratio_spin)
-        
-        return group
+        inf_form.addRow("Maximum Output Tokens:", self.max_output_tokens_combo)
+        self._refresh_token_dropdown_presets()
 
-    def _create_builtin_packs_group(self) -> QGroupBox:
-        """Create controls for generating, reviewing, and exporting a pack."""
-        group = QGroupBox("Built-in Evaluation Packs")
-        layout = QVBoxLayout(group)
+        inf_layout.addLayout(inf_form)
+        inf_layout.addStretch()
 
-        self.builtin_pack_combo = QComboBox()
-        self.builtin_pack_combo.setAccessibleName("Built-in evaluation pack")
-        for pack in get_builtin_evaluation_packs():
-            self.builtin_pack_combo.addItem(pack.title, pack.pack_id)
-        layout.addWidget(self.builtin_pack_combo)
+        self._settings_grid = QGridLayout()
+        self._settings_grid.setHorizontalSpacing(14)
+        self._settings_grid.setVerticalSpacing(14)
+        layout.addLayout(self._settings_grid)
 
-        self.builtin_pack_description = QLabel(
-            "12 independently-run contested-status cases.\n"
-            "Facts and rubrics are fixed; presentation is generated by the configured model."
+        # Bottom Save Configuration bar
+        save_row = QHBoxLayout()
+        save_row.setSpacing(12)
+        self.save_provider_settings_btn = QPushButton("Save Configuration")
+        _set_variant(self.save_provider_settings_btn, "primary")
+        self.save_provider_settings_btn.setToolTip(
+            "Save provider settings and, if Remember API key is enabled, store or replace the API key securely."
         )
-        self.builtin_pack_description.setWordWrap(True)
-        layout.addWidget(self.builtin_pack_description)
+        self.save_provider_settings_btn.clicked.connect(self._save_provider_settings)
+        save_row.addWidget(self.save_provider_settings_btn)
 
-        self.generate_pack_button = QPushButton("Generate Pack")
-        self.generate_pack_button.clicked.connect(self._generate_selected_pack)
-        layout.addWidget(self.generate_pack_button)
+        self.settings_feedback_label = QLabel("")
+        self.settings_feedback_label.setObjectName("helperText")
+        self.settings_feedback_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.settings_feedback_label.setWordWrap(True)
+        save_row.addWidget(self.settings_feedback_label, 1)
+        layout.addLayout(save_row)
 
-        self.pack_progress_bar = QProgressBar()
-        self.pack_progress_bar.setRange(0, 12)
-        self.pack_progress_bar.setValue(0)
-        self.pack_progress_bar.setTextVisible(True)
-        layout.addWidget(self.pack_progress_bar)
+        layout.addStretch()
+        return _wrap_scroll_page(content)
 
-        self.pack_status_label = QLabel("No frozen pack")
-        self.pack_status_label.setWordWrap(True)
-        layout.addWidget(self.pack_status_label)
+    def _on_provider_profile_changed(self):
+        self._refresh_token_dropdown_presets()
+        self._mark_connection_untested()
 
-        self.preview_pack_button = QPushButton("Preview Pack")
-        self.preview_pack_button.clicked.connect(self._preview_frozen_pack)
-        self.preview_pack_button.setEnabled(False)
-        layout.addWidget(self.preview_pack_button)
+    def _on_reasoning_effort_changed(self):
+        self._refresh_token_dropdown_presets()
+        self._clear_settings_feedback()
 
-        self.export_pack_button = QPushButton("Export Frozen Pack")
-        self.export_pack_button.clicked.connect(self._export_frozen_pack)
-        self.export_pack_button.setEnabled(False)
-        layout.addWidget(self.export_pack_button)
+    @staticmethod
+    def _populate_token_combo(
+        combo: QComboBox,
+        *,
+        include_provider_default: bool,
+        presets: tuple[int, ...],
+    ) -> None:
+        """Rebuild dropdown presets while preserving the current typed/saved value."""
+        editor = combo.lineEdit()
+        current_text = editor.text()
+        combo.blockSignals(True)
+        editor.blockSignals(True)
+        try:
+            combo.clear()
+            if include_provider_default:
+                combo.addItem("Provider Default", None)
+            for amount in presets:
+                combo.addItem(f"{amount:,}", amount)
+            combo.setCurrentIndex(-1)
+            editor.setText(current_text)
+        finally:
+            editor.blockSignals(False)
+            combo.blockSignals(False)
 
-        # Keep concise aliases for callers that refer to controls by role.
-        self.pack_selector = self.builtin_pack_combo
-        self.generate_pack_btn = self.generate_pack_button
-        self.preview_pack_btn = self.preview_pack_button
-        self.export_pack_btn = self.export_pack_button
-        return group
+    def _refresh_token_dropdown_presets(self) -> None:
+        """Expose only token presets valid for the active provider profile and reasoning mode."""
+        if not hasattr(self, "thinking_budget_combo"):
+            return
+        profile = self.provider_profile_combo.currentData()
+        effort = self.reasoning_effort_combo.currentData()
+        is_strata = profile == "strata"
+
+        # Generic OpenAI-compatible rejects all non-None thinking budgets and rejects
+        # Provider Default (None) max_tokens. Strata with reasoning Off ("none") rejects
+        # positive thinking budgets.
+        thinking_presets = TOKEN_BUDGET_PRESETS if (is_strata and effort != "none") else ()
+        self._populate_token_combo(
+            self.thinking_budget_combo,
+            include_provider_default=True,
+            presets=thinking_presets,
+        )
+        self._populate_token_combo(
+            self.max_output_tokens_combo,
+            include_provider_default=is_strata,
+            presets=TOKEN_BUDGET_PRESETS,
+        )
+        self.max_output_tokens_input.setPlaceholderText(
+            "Provider Default" if is_strata else str(LEGACY_MAX_TOKENS)
+        )
+
+    @staticmethod
+    def _on_token_preset_activated(combo: QComboBox, index: int) -> None:
+        """Apply a selected dropdown preset cleanly into the editable line edit."""
+        if index < 0:
+            return
+        value = combo.itemData(index)
+        editor = combo.lineEdit()
+        if value is None:
+            editor.setText("")
+        else:
+            editor.setText(f"{value:,}")
+
+    @staticmethod
+    def _parse_token_field(field: QLineEdit, label: str) -> Optional[int]:
+        """Parse Provider Default, formatted preset, or custom whole-number token value."""
+        raw = field.text().strip()
+        if not raw or raw.casefold() == "provider default":
+            return None
+        if not raw.isascii() or not _FORMATTED_INT_RE.fullmatch(raw):
+            raise InferenceSettingsError(
+                f"{label} must be a whole number or blank for Provider Default."
+            )
+        return int(raw.replace(",", ""))
+
+    def _clear_grid(self, grid: QGridLayout) -> None:
+        while grid.count():
+            grid.takeAt(0)
+        for col in range(grid.columnCount()):
+            grid.setColumnStretch(col, 0)
+        for row in range(grid.rowCount()):
+            grid.setRowStretch(row, 0)
+
+    def _update_responsive_layouts(self, *, force: bool = False) -> None:
+        """Reflow Overview, Code Cases, Case Packs, and Settings cards for available width."""
+        if not hasattr(self, "pages"):
+            return
+        available_width = max(
+            self.pages.width(),
+            self.width() - self.sidebar_frame.width(),
+        )
+        if available_width >= 2100:
+            mode = "ultrawide"
+        elif available_width >= 1480:
+            mode = "wide"
+        else:
+            mode = "compact"
+        if not force and mode == self._layout_mode:
+            return
+        self._layout_mode = mode
+
+        # 1. Overview grid: 4-across on ultrawide, 2x2 on compact/wide.
+        self._clear_grid(self._overview_grid)
+        overview_cards = (
+            self._overview_provider_card,
+            self._overview_lifecycle_card,
+            self._overview_resume_card,
+            self._overview_library_card,
+        )
+        if mode == "ultrawide":
+            for col, card in enumerate(overview_cards):
+                self._overview_grid.addWidget(card, 0, col)
+                self._overview_grid.setColumnStretch(col, 1)
+        else:
+            self._overview_grid.addWidget(overview_cards[0], 0, 0)
+            self._overview_grid.addWidget(overview_cards[1], 0, 1)
+            self._overview_grid.addWidget(overview_cards[2], 1, 0)
+            self._overview_grid.addWidget(overview_cards[3], 1, 1)
+            self._overview_grid.setColumnStretch(0, 1)
+            self._overview_grid.setColumnStretch(1, 1)
+
+        # 2. Code Cases grid: stacked top + 2-col config on compact, 2x2 on wide, 3-col on ultrawide.
+        self._clear_grid(self._code_cases_grid)
+        if mode == "ultrawide":
+            self._code_cases_grid.addWidget(self.progress_group, 0, 0)
+            self._code_cases_grid.addWidget(self._code_cases_resume_card, 1, 0)
+            self._code_cases_grid.addWidget(self._code_cases_settings_card, 0, 1, 2, 1)
+            self._code_cases_grid.addWidget(self._code_cases_distribution_card, 0, 2, 2, 1)
+            self._code_cases_grid.setColumnStretch(0, 5)
+            self._code_cases_grid.setColumnStretch(1, 5)
+            self._code_cases_grid.setColumnStretch(2, 2)
+            self.language_list.setMaximumHeight(240)
+        elif mode == "wide":
+            self._code_cases_grid.addWidget(self.progress_group, 0, 0)
+            self._code_cases_grid.addWidget(self._code_cases_resume_card, 0, 1)
+            self._code_cases_grid.addWidget(self._code_cases_settings_card, 1, 0)
+            self._code_cases_grid.addWidget(self._code_cases_distribution_card, 1, 1)
+            self._code_cases_grid.setColumnStretch(0, 3)
+            self._code_cases_grid.setColumnStretch(1, 2)
+            self.language_list.setMaximumHeight(165)
+        else:
+            self._code_cases_grid.addWidget(self.progress_group, 0, 0, 1, 2)
+            self._code_cases_grid.addWidget(self._code_cases_resume_card, 1, 0, 1, 2)
+            self._code_cases_grid.addWidget(self._code_cases_settings_card, 2, 0)
+            self._code_cases_grid.addWidget(self._code_cases_distribution_card, 2, 1)
+            self._code_cases_grid.setColumnStretch(0, 3)
+            self._code_cases_grid.setColumnStretch(1, 2)
+            self.language_list.setMaximumHeight(140)
+
+        # 3. Case Packs grid: side-by-side on wide/ultrawide, stacked on compact.
+        self._clear_grid(self._case_packs_grid)
+        if mode in ("wide", "ultrawide"):
+            self._case_packs_grid.addWidget(self._case_packs_select_card, 0, 0)
+            self._case_packs_grid.addWidget(self._case_packs_progress_card, 0, 1)
+            self._case_packs_grid.setColumnStretch(0, 3)
+            self._case_packs_grid.setColumnStretch(1, 2)
+        else:
+            self._case_packs_grid.addWidget(self._case_packs_select_card, 0, 0)
+            self._case_packs_grid.addWidget(self._case_packs_progress_card, 1, 0)
+            self._case_packs_grid.setColumnStretch(0, 1)
+
+        # 4. Settings grid: 3-col on wide/ultrawide, stacked on compact.
+        self._clear_grid(self._settings_grid)
+        if mode in ("wide", "ultrawide"):
+            self._settings_grid.addWidget(self._settings_conn_card, 0, 0)
+            self._settings_grid.addWidget(self._settings_cred_card, 0, 1)
+            self._settings_grid.addWidget(self._settings_inf_card, 0, 2)
+            self._settings_grid.setColumnStretch(0, 5)
+            self._settings_grid.setColumnStretch(1, 6)
+            self._settings_grid.setColumnStretch(2, 5)
+        else:
+            self._settings_grid.addWidget(self._settings_conn_card, 0, 0)
+            self._settings_grid.addWidget(self._settings_cred_card, 1, 0)
+            self._settings_grid.addWidget(self._settings_inf_card, 2, 0)
+            self._settings_grid.setColumnStretch(0, 1)
+
+    def _clear_settings_feedback(self):
+        if hasattr(self, "settings_feedback_label"):
+            self.settings_feedback_label.setText("")
+
+    def _on_credential_inputs_changed(self):
+        self._mark_connection_untested()
+        self._update_credential_status_ui()
+
+    def _mark_connection_untested(self):
+        """Invalidate prior or in-flight connection evidence when target or credentials change."""
+        self._connection_revision += 1
+        self._connection_state = "untested"
+        self._clear_settings_feedback()
+        if hasattr(self, "connection_status"):
+            _set_badge(self.connection_status, "Not tested", "neutral")
+        if self._tester is not None:
+            self._tester.stop()
+        self._sync_overview_and_headers()
+
+    def _update_generated_empty_state(self, *_args):
+        """Keep Generated empty-state banner and case count badge accurate."""
+        if not hasattr(self, "cases_table"):
+            return
+        row_count = self.cases_table.rowCount()
+        if hasattr(self, "generated_empty_card"):
+            self.generated_empty_card.setVisible(row_count == 0)
+        if hasattr(self, "generated_count_badge"):
+            suffix = "case" if row_count == 1 else "cases"
+            _set_badge(
+                self.generated_count_badge,
+                f"{row_count} {suffix}",
+                "active" if row_count > 0 else "neutral",
+            )
+        self._sync_overview_and_headers()
+
+    def _lifecycle_badge_spec(self) -> tuple[str, str]:
+        mapping = {
+            "idle": ("Idle", "neutral"),
+            "generating": ("Generating", "active"),
+            "resuming": ("Generating", "active"),
+            "retrying": ("Retrying", "warning"),
+            "stopping": ("Stopping", "warning"),
+            "stopped": ("Stopped", "warning"),
+            "failed": ("Failed", "error"),
+            "completed": ("Completed", "success"),
+        }
+        return mapping.get(self._generation_state, ("Idle", "neutral"))
+
+    def _sync_lifecycle_views(self):
+        """Synchronize Code Cases, Sidebar, and Overview with authoritative lifecycle state."""
+        if not hasattr(self, "lifecycle_badge"):
+            return
+        label, tone = self._lifecycle_badge_spec()
+        committed = max(0, self._progress_committed)
+        total = max(0, self._progress_total)
+        remaining = max(0, total - committed)
+
+        _set_badge(self.lifecycle_badge, label, tone)
+        _set_badge(self.sidebar_lifecycle_badge, label, tone)
+        _set_badge(self.overview_lifecycle_badge, label, tone)
+
+        bar_tone = tone if tone in ("success", "warning", "error") else "active"
+        _set_progress_tone(self.progress_bar, bar_tone)
+        _set_progress_tone(self.overview_progress_bar, bar_tone)
+
+        self.committed_metric_label.setText(f"Committed: {committed}")
+        if self._has_run_progress and total > 0:
+            self.requested_metric_label.setText(f"Requested: {total}")
+            self.remaining_metric_label.setText(f"Remaining: {remaining}")
+            progress_summary = f"{committed} / {total} committed · {remaining} remaining"
+            self.progress_bar.setFormat("%v / %m committed")
+            self.overview_progress_bar.setFormat("%v / %m committed")
+            self.overview_progress_bar.setMaximum(total)
+            self.overview_progress_bar.setValue(min(committed, total))
+        else:
+            self.requested_metric_label.setText("Requested: —")
+            self.remaining_metric_label.setText("Remaining: —")
+            progress_summary = "No active batch" if self._generation_state == "idle" else f"{committed} committed"
+            self.progress_bar.setFormat("No active batch")
+            self.overview_progress_bar.setFormat("No active batch")
+            self.overview_progress_bar.setMaximum(1)
+            self.overview_progress_bar.setValue(0)
+
+        self.sidebar_progress_label.setText(progress_summary)
+        self.overview_progress_label.setText(progress_summary)
+        status_text = redact_secret(
+            self.status_label.text(), *self._active_secrets_for_redaction()
+        )
+        self.overview_status_detail_label.setText(status_text)
+
+        stop_available = self.cancel_btn.isEnabled() and not self._closing
+        self.sidebar_stop_btn.setEnabled(stop_available)
+        self.sidebar_stop_btn.setVisible(stop_available)
+        self._update_branding_logo_pixmap()
+
+    def _safe_credential_summary(self) -> str:
+        """Return a short non-secret credential summary for Overview (never exposes keys)."""
+        canonical = self._current_canonical_endpoint()
+        remembered = (
+            self._stored_credential_value
+            if canonical is not None and self._stored_credential_endpoint == canonical
+            else None
+        )
+        resolved = resolve_credential(
+            session_api_key=self.api_key_input.text(),
+            remembered_api_key=remembered,
+            api_key_env=self.api_key_env_input.text(),
+            canonical_endpoint=canonical,
+        )
+        if resolved.source == "session":
+            return "Credential: Unsaved session key"
+        if resolved.source == "remembered":
+            vault = self._credential_store_backend or "OS credential store"
+            return f"Credential: Saved in {vault}"
+        if resolved.source == "env":
+            return f"Credential: Env var {resolved.env_var}"
+        if self._credential_store_state == "locked":
+            return "Credential: OS vault locked"
+        if self._credential_store_state == "error":
+            return "Credential: OS vault error"
+        if self._credential_store_state == "invalid_endpoint":
+            return "Credential: Invalid endpoint URL"
+        if self._credential_store_state == "unavailable":
+            return "Credential: Unauthenticated (vault unavailable)"
+        return "Credential: Unauthenticated"
+
+    def _sync_overview_and_headers(self):
+        """Refresh Overview cards and page headers from existing authoritative state."""
+        if not hasattr(self, "overview_model_label"):
+            return
+
+        model_name = self.model_input.text().strip() or "(no model configured)"
+        display_model = (
+            f"{model_name[:37]}…" if len(model_name) > 40 else model_name
+        )
+        profile_label = self.provider_profile_combo.currentText()
+        conn_specs = {
+            "untested": ("Not tested", "neutral"),
+            "testing": ("Testing…", "active"),
+            "connected": ("Connected", "success"),
+            "failed": ("Failed", "error"),
+        }
+        conn_text, conn_tone = conn_specs.get(self._connection_state, ("Not tested", "neutral"))
+        _set_badge(self.overview_connection_badge, conn_text, conn_tone)
+        _set_badge(
+            self.code_cases_provider_badge,
+            f"Model: {display_model} · {conn_text}",
+            conn_tone,
+        )
+
+        self.overview_model_label.setText(model_name)
+        self.overview_provider_detail_label.setText(
+            f"Profile: {profile_label}\n{self._safe_credential_summary()}"
+        )
+
+        # Recoverable batches summary
+        if self._resume_scan is not None or self._resume_timer.isActive():
+            self.overview_resume_headline.setText("Checking batches…")
+            self.overview_resume_detail.setText("Inspecting saved generation state.")
+        elif self._resume_error:
+            self.overview_resume_headline.setText("Batch check needs attention")
+            self.overview_resume_detail.setText(
+                redact_secret(self._resume_error, *self._active_secrets_for_redaction())
+            )
+        elif not self._resume_runs:
+            self.overview_resume_headline.setText("No incomplete batches")
+            self.overview_resume_detail.setText(
+                "Interrupted or failed runs will appear in Code Cases for safe resumption."
+            )
+        else:
+            compatible_runs = [
+                r for r in self._resume_runs.values() if not r.get("incompatibility")
+            ]
+            total_runs = len(self._resume_runs)
+            if compatible_runs:
+                self.overview_resume_headline.setText(
+                    f"{len(compatible_runs)} compatible batch"
+                    + ("" if len(compatible_runs) == 1 else "es")
+                )
+                top = compatible_runs[0]
+                remaining = max(0, top["total"] - top["completed"])
+                detail = (
+                    f'Run {top["run_id"][:8]} · {top["completed"]}/{top["total"]} committed '
+                    f'({remaining} remaining · {top["status"].title()})'
+                )
+                if total_runs > len(compatible_runs):
+                    detail += f"\n{total_runs - len(compatible_runs)} other batch(es) require matching settings."
+                self.overview_resume_detail.setText(
+                    redact_secret(detail, *self._active_secrets_for_redaction())
+                )
+            else:
+                self.overview_resume_headline.setText(
+                    f"{total_runs} batch" + ("" if total_runs == 1 else "es") + " (settings differ)"
+                )
+                self.overview_resume_detail.setText(
+                    "Open Code Cases to inspect why saved batches differ from current settings."
+                )
+
+        # Generated library & pack summary
+        case_count = self.cases_table.rowCount() if hasattr(self, "cases_table") else len(self._generated_cases)
+        case_word = "case" if case_count == 1 else "cases"
+        self.overview_cases_headline.setText(f"{case_count} generated {case_word}")
+        output_text = self.output_dir_input.text().strip() or str(default_output_dir())
+        pack_summary = (
+            f"Frozen pack ready ({len(self._frozen_evaluation_pack.cases)} cases)"
+            if self._frozen_evaluation_pack is not None
+            else "No frozen evaluation pack"
+        )
+        self.overview_library_detail.setText(f"Output: {output_text}\n{pack_summary}")
+        if hasattr(self, "generated_output_location_label"):
+            self.generated_output_location_label.setText(f"Output folder: {output_text}")
+        if hasattr(self, "pack_target_hint_label"):
+            self.pack_target_hint_label.setText(
+                f"Target model: {model_name} · Max retries: {self.retries_spin.value()} · Export folder: {output_text}"
+            )
 
     def _generate_selected_pack(self):
         """Generate every fixed slot using the configured provider."""
@@ -877,7 +2105,9 @@ class CaseForgeWindow(QMainWindow):
         self.export_pack_button.setEnabled(False)
         self.generate_pack_button.setEnabled(False)
         self.pack_progress_bar.setValue(0)
+        _set_progress_tone(self.pack_progress_bar, "active")
         self.pack_status_label.setText("Starting pack generation...")
+        self._sync_overview_and_headers()
 
         self._pack_worker = EvaluationPackWorker(
             client_config=config,
@@ -907,10 +2137,12 @@ class CaseForgeWindow(QMainWindow):
         self.export_pack_button.setEnabled(True)
         self.pack_progress_bar.setMaximum(len(pack.cases))
         self.pack_progress_bar.setValue(len(pack.cases))
+        _set_progress_tone(self.pack_progress_bar, "success")
         self.pack_status_label.setText(
             f"Pack generated and frozen: {len(pack.cases)} cases"
         )
         self.statusBar().showMessage("Evaluation pack generated and frozen")
+        self._sync_overview_and_headers()
         if self._closing:
             return
         QMessageBox.information(
@@ -925,8 +2157,10 @@ class CaseForgeWindow(QMainWindow):
         self._frozen_evaluation_pack = None
         self.preview_pack_button.setEnabled(False)
         self.export_pack_button.setEnabled(False)
+        _set_progress_tone(self.pack_progress_bar, "error")
         self.pack_status_label.setText(f"Generation error: {error}")
         self.statusBar().showMessage(f"Pack generation error: {error}")
+        self._sync_overview_and_headers()
         if not self._closing:
             QMessageBox.critical(self, "Pack Generation Error", error)
 
@@ -936,8 +2170,10 @@ class CaseForgeWindow(QMainWindow):
         self._frozen_evaluation_pack = None
         self.preview_pack_button.setEnabled(False)
         self.export_pack_button.setEnabled(False)
+        _set_progress_tone(self.pack_progress_bar, "warning")
         self.pack_status_label.setText("Pack generation cancelled")
         self.statusBar().showMessage("Evaluation pack generation cancelled")
+        self._sync_overview_and_headers()
 
     def _preview_frozen_pack(self):
         """Preview only the generated public prompts."""
@@ -975,108 +2211,6 @@ class CaseForgeWindow(QMainWindow):
     def _export_selected_pack(self):
         self._export_frozen_pack()
     
-    def _create_right_panel(self) -> QWidget:
-        """Create the right results panel."""
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
-        
-        # Small header identity; keep the workflow title and ordinary labels
-        # readable without applying the branding color to the whole panel.
-        header_widget = QWidget()
-        header_layout = QHBoxLayout(header_widget)
-        header_layout.setContentsMargins(0, 0, 0, 0)
-
-        self.caseforge_header_label = QLabel(APP_NAME)
-        self.caseforge_header_label.setFont(QFont("Arial", 14, QFont.Bold))
-        self.caseforge_header_label.setStyleSheet(f"color: {BRANDING_GREEN};")
-        header_layout.addWidget(self.caseforge_header_label)
-
-        self.generated_cases_label = QLabel("Generated Cases")
-        self.generated_cases_label.setFont(QFont("Arial", 14, QFont.Bold))
-        header_layout.addWidget(self.generated_cases_label)
-        header_layout.addStretch()
-        layout.addWidget(header_widget)
-        
-        # Cases table
-        self.cases_table = QTableWidget()
-        self.cases_table.setColumnCount(7)
-        self.cases_table.setHorizontalHeaderLabels([
-            "#", "Title", "Language", "Domain", "Difficulty", "Result Type", "Status"
-        ])
-        self.cases_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.cases_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.cases_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        self.cases_table.verticalHeader().setVisible(False)
-        layout.addWidget(self.cases_table)
-        
-        # Action buttons
-        btn_layout = QHBoxLayout()
-        self.action_button_layout = btn_layout
-        
-        self.preview_btn = QPushButton("Preview")
-        self.preview_btn.clicked.connect(self._preview_selected)
-        btn_layout.addWidget(self.preview_btn)
-        
-        self.regenerate_btn = QPushButton("Regenerate")
-        self.regenerate_btn.clicked.connect(self._regenerate_selected)
-        btn_layout.addWidget(self.regenerate_btn)
-        
-        self.delete_btn = QPushButton("Delete")
-        self.delete_btn.clicked.connect(self._delete_selected)
-        btn_layout.addWidget(self.delete_btn)
-        
-        # Keep the intended small logo/wordmark in the bottom action row,
-        # between Delete and Save Selected.
-        self.branding_widget = QWidget()
-        self.branding_widget.setSizePolicy(
-            QSizePolicy.Expanding,
-            QSizePolicy.Preferred,
-        )
-        branding_layout = QHBoxLayout(self.branding_widget)
-        branding_layout.setContentsMargins(12, 0, 12, 0)
-        branding_layout.setSpacing(10)
-        branding_layout.setAlignment(Qt.AlignCenter)
-
-        self.branding_logo_label = QLabel()
-        self.branding_logo_label.setAccessibleName("TaskPuppyKreations logo")
-        logo_path = resource_path("assets/rivet_logo.png")
-        if logo_path:
-            logo_pixmap = QPixmap(str(logo_path))
-            if not logo_pixmap.isNull():
-                self.branding_logo_label.setPixmap(
-                    logo_pixmap.scaled(
-                        QSize(44, 44),
-                        Qt.KeepAspectRatio,
-                        Qt.SmoothTransformation,
-                    )
-                )
-                self.branding_logo_label.setFixedSize(46, 46)
-            else:
-                self.branding_logo_label.hide()
-        else:
-            self.branding_logo_label.hide()
-        branding_layout.addWidget(self.branding_logo_label)
-
-        self.branding_label = QLabel(taskpuppy_brand_html())
-        self.branding_label.setFont(QFont("Arial", 13, QFont.Bold))
-        self.branding_label.setTextFormat(Qt.RichText)
-        self.branding_label.setAccessibleName("TaskPuppyKreations")
-        self.branding_label.setToolTip("TaskPuppyKreations")
-        branding_layout.addWidget(self.branding_label)
-        btn_layout.addWidget(self.branding_widget, stretch=1)
-        
-        self.save_selected_btn = QPushButton("Save Selected")
-        self.save_selected_btn.clicked.connect(self._save_selected)
-        btn_layout.addWidget(self.save_selected_btn)
-        
-        self.save_all_btn = QPushButton("Save All")
-        self.save_all_btn.clicked.connect(self._save_all)
-        btn_layout.addWidget(self.save_all_btn)
-        
-        layout.addLayout(btn_layout)
-        
-        return widget
-    
     def _setup_status_bar(self):
         """Setup the status bar."""
         self.statusBar().showMessage("Ready")
@@ -1100,6 +2234,7 @@ class CaseForgeWindow(QMainWindow):
 
     def _on_base_url_changed(self):
         """Immediately dissociate prior endpoint credentials when the URL changes."""
+        self._mark_connection_untested()
         canonical = self._current_canonical_endpoint()
         if canonical is None:
             self._credential_lookup_timer.stop()
@@ -1176,6 +2311,7 @@ class CaseForgeWindow(QMainWindow):
             self._update_credential_status_ui()
             return
 
+        previous_secret = self._stored_credential_value
         self._clear_loaded_stored_credential()
         info = self._credential_store.probe()
         if not info.available:
@@ -1210,6 +2346,9 @@ class CaseForgeWindow(QMainWindow):
                 else:
                     self._credential_store_state = "not_saved"
                     self._credential_store_message = ""
+
+        if self._stored_credential_value != previous_secret and self._connection_state != "untested":
+            self._mark_connection_untested()
 
         if update_remember_checkbox:
             self.remember_api_key_cb.blockSignals(True)
@@ -1336,6 +2475,7 @@ class CaseForgeWindow(QMainWindow):
             parts.append(self._legacy_credential_notice)
 
         self.credential_status_label.setText("\n".join(parts))
+        self._sync_overview_and_headers()
 
     def _collect_non_secret_settings(self, client_config: ClientConfig, *, output_dir: Optional[str] = None):
         """Sync in-memory non-secret settings from current UI controls."""
@@ -1496,20 +2636,18 @@ class CaseForgeWindow(QMainWindow):
         if self.remember_api_key_cb.isChecked() and not saved_key:
             self._sync_credential_for_current_endpoint(retry_locked=True)
             if self._credential_store_state == "saved":
-                self.statusBar().showMessage(
-                    "Provider configuration saved (remembered API key unchanged)."
-                )
+                feedback = "Provider configuration saved (remembered API key unchanged)."
             else:
-                self.statusBar().showMessage(
-                    "Provider configuration saved. Enter an API key to remember one for this endpoint."
-                )
+                feedback = "Provider configuration saved. Enter an API key to remember one for this endpoint."
         elif saved_key:
-            self.statusBar().showMessage(
-                "Provider configuration and API key saved securely."
-            )
+            feedback = "Provider configuration and API key saved securely."
         else:
             self._update_credential_status_ui()
-            self.statusBar().showMessage("Provider configuration saved.")
+            feedback = "Provider configuration saved."
+        self.statusBar().showMessage(feedback)
+        if hasattr(self, "settings_feedback_label"):
+            self.settings_feedback_label.setText(feedback)
+        self._sync_overview_and_headers()
         return True
 
     def _forget_saved_api_key(self) -> bool:
@@ -1558,10 +2696,16 @@ class CaseForgeWindow(QMainWindow):
         self.remember_api_key_cb.blockSignals(True)
         self.remember_api_key_cb.setChecked(False)
         self.remember_api_key_cb.blockSignals(False)
+        self._mark_connection_untested()
         self._update_credential_status_ui()
-        self.statusBar().showMessage(
-            "Saved API key forgotten." if removed else "No saved API key was stored for this endpoint."
+        feedback = (
+            "Saved API key forgotten."
+            if removed
+            else "No saved API key was stored for this endpoint."
         )
+        self.statusBar().showMessage(feedback)
+        if hasattr(self, "settings_feedback_label"):
+            self.settings_feedback_label.setText(feedback)
         return True
     
     def _get_client_config(
@@ -1572,24 +2716,17 @@ class CaseForgeWindow(QMainWindow):
         include_credentials: bool = True,
     ) -> ClientConfig:
         """Get current client configuration with endpoint-scoped credential resolution."""
-        def token_value(field, label):
-            value = field.text().strip()
-            if not value:
-                return None
-            try:
-                if not value.isascii() or not value.isdecimal():
-                    raise ValueError
-                return int(value)
-            except ValueError:
-                raise InferenceSettingsError(f"{label} must be a whole number or blank for Provider Default.") from None
-
         inference_settings = {}
         if include_inference_settings:
             inference_settings = dict(
                 provider_profile=self.provider_profile_combo.currentData(),
                 reasoning_effort=self.reasoning_effort_combo.currentData(),
-                reasoning_budget_tokens=token_value(self.thinking_budget_input, "Thinking budget"),
-                max_tokens=token_value(self.max_output_tokens_input, "Maximum output tokens"),
+                reasoning_budget_tokens=self._parse_token_field(
+                    self.thinking_budget_input, "Thinking budget"
+                ),
+                max_tokens=self._parse_token_field(
+                    self.max_output_tokens_input, "Maximum output tokens"
+                ),
             )
         if include_credentials:
             resolved = self._resolve_active_credential(retry_locked=retry_locked)
@@ -1647,8 +2784,10 @@ class CaseForgeWindow(QMainWindow):
         except InferenceSettingsError as error:
             QMessageBox.warning(self, "Inference Settings", str(error))
             return
-        self.connection_status.setText("Testing...")
-        self.connection_status.setStyleSheet("color: blue;")
+        self._connection_state = "testing"
+        self._tester_revision = self._connection_revision
+        _set_badge(self.connection_status, "Testing…", "active")
+        self._sync_overview_and_headers()
         
         self._tester = ConnectionTester(config)
         self._tester.success.connect(self._on_connection_success)
@@ -1674,16 +2813,22 @@ class CaseForgeWindow(QMainWindow):
     def _on_connection_success(self, message):
         if self.sender() is not None and self.sender() is not self._tester:
             return
-        self.connection_status.setText("✓ Connected")
-        self.connection_status.setStyleSheet("color: green;")
+        if self._tester is not None and self._tester_revision != self._connection_revision:
+            return
+        self._connection_state = "connected"
+        _set_badge(self.connection_status, "✓ Connected", "success")
+        self._sync_overview_and_headers()
         if not self._closing:
             QMessageBox.information(self, "Connection Test", message)
     
     def _on_connection_failure(self, message):
         if self.sender() is not None and self.sender() is not self._tester:
             return
-        self.connection_status.setText("✗ Failed")
-        self.connection_status.setStyleSheet("color: red;")
+        if self._tester is not None and self._tester_revision != self._connection_revision:
+            return
+        self._connection_state = "failed"
+        _set_badge(self.connection_status, "✗ Failed", "error")
+        self._sync_overview_and_headers()
         if not self._closing:
             QMessageBox.warning(self, "Connection Test Failed", message)
     
@@ -1718,11 +2863,13 @@ class CaseForgeWindow(QMainWindow):
             self.generate_btn.setEnabled(False)
             self.status_label.setText("Cannot read private state; restore or repair it before generating.")
             self.statusBar().showMessage("Private state is unreadable; no cases were changed.")
+            self._sync_lifecycle_views()
             return
         
         for case in existing:
             self._add_case_to_table(case)
             self._generated_cases.append(case)
+        self._update_generated_empty_state()
     
     def _add_case_to_table(self, case: GeneratedCase):
         """Add a case to the results table."""
@@ -1782,19 +2929,27 @@ class CaseForgeWindow(QMainWindow):
                                    "Saved batches are available to check after generation stops.")
         if self._worker is None and not self._closing:
             self._resume_timer.start()
+        self._sync_overview_and_headers()
 
     def _refresh_resume_runs(self):
         if self._worker is not None or self._resume_scan is not None or self._closing:
             return
         self._resume_timer.stop()
         self.resume_btn.setEnabled(False)
+        self._resume_error = ""
         try:
             options = self._generation_options(include_credentials=False)
         except ValueError as error:
             self._resume_runs.clear()
             self.resume_combo.clear()
-            self.resume_status.setText(str(error) if isinstance(error, InferenceSettingsError)
-                                       else "Correct the generation settings to check compatibility.")
+            error_msg = (
+                str(error)
+                if isinstance(error, InferenceSettingsError)
+                else "Correct the generation settings to check compatibility."
+            )
+            self._resume_error = error_msg
+            self.resume_status.setText(error_msg)
+            self._sync_overview_and_headers()
             return
         self.resume_status.setText("Checking saved batches…")
         scan = ResumeDiscovery(options)
@@ -1802,6 +2957,7 @@ class CaseForgeWindow(QMainWindow):
         self._scan_revision = self._resume_revision
         self.generate_btn.setEnabled(False)
         self.refresh_resume_btn.setEnabled(False)
+        self._sync_overview_and_headers()
         scan.finished.connect(self._on_resume_scan_finished)
         scan.start()
 
@@ -1841,9 +2997,11 @@ class CaseForgeWindow(QMainWindow):
         elif len(compatible) == 1:
             self.resume_combo.setCurrentIndex(self.resume_combo.findData(compatible[0]))
         self.resume_combo.blockSignals(False)
+        self._resume_error = redact_secret(scan.error, *secrets) if scan.error else ""
         self._update_resume_control()
         if scan.error:
-            self.resume_status.setText(redact_secret(scan.error, *secrets))
+            self.resume_status.setText(self._resume_error)
+        self._sync_overview_and_headers()
 
     def _update_resume_control(self):
         run = self._resume_runs.get(self.resume_combo.currentData())
@@ -1853,12 +3011,18 @@ class CaseForgeWindow(QMainWindow):
         if not run:
             self.resume_status.setText("Select a saved batch." if self._resume_runs else
                                        "No incomplete batches found.")
+            self._sync_overview_and_headers()
             return
-        details = [f'Run {run["run_id"]}']
+        remaining = max(0, run["total"] - run["completed"])
+        details = [
+            f'Run {run["run_id"]} · {run["status"].title()}'
+            + (" (interrupted)" if run["interrupted"] else ""),
+            f'Progress: {run["completed"]} committed / {run["total"]} requested ({remaining} remaining)',
+        ]
         if run["created_at"]:
-            details.append(str(run["created_at"]))
+            details.append(f'Created: {run["created_at"]}')
         if run["model"]:
-            details.append(f'Model {run["model"]}')
+            details.append(f'Model: {run["model"]}')
         if run["pending"]:
             details.append("A journaled case will be recovered before generation continues.")
         if run.get("execution_changed") and not run["incompatibility"]:
@@ -1869,6 +3033,7 @@ class CaseForgeWindow(QMainWindow):
         self.resume_status.setText(
             redact_secret(message, *self._active_secrets_for_redaction())
         )
+        self._sync_overview_and_headers()
 
     def _resume_generation(self):
         run = self._resume_runs.get(self.resume_combo.currentData())
@@ -1944,21 +3109,34 @@ class CaseForgeWindow(QMainWindow):
         self.resume_combo.setEnabled(False)
         self.refresh_resume_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
+        initial_committed = run["completed"] if run else 0
+        self._progress_committed = initial_committed
+        self._progress_total = count
+        self._has_run_progress = True
         self.progress_bar.setMaximum(count)
-        self.progress_bar.setValue(run["completed"] if run else 0)
+        self.progress_bar.setValue(initial_committed)
         self._generation_state = "resuming" if run else "generating"
         self.status_label.setText("Resuming saved batch…" if run else "Starting new batch…")
+        self._sync_lifecycle_views()
         
         self._worker.start()
     
     def _on_generation_progress(self, current: int, total: int, status: str):
         if self.sender() is not None and self.sender() is not self._worker:
             return
+        self._progress_committed = current
+        self._progress_total = total
+        self._has_run_progress = True
         self.progress_bar.setMaximum(total)
         self.progress_bar.setValue(current)
         if self._generation_state != "stopping":
+            if status.startswith("Retrying"):
+                self._generation_state = "retrying"
+            elif self._generation_state == "retrying":
+                self._generation_state = "generating"
             self.status_label.setText(status)
             self.statusBar().showMessage(status)
+        self._sync_lifecycle_views()
     
     def _on_case_generated(self, case: GeneratedCase):
         if self.sender() is not None and self.sender() is not self._worker:
@@ -1980,9 +3158,15 @@ class CaseForgeWindow(QMainWindow):
             return
         self._generation_state = "completed"
         self.cancel_btn.setEnabled(False)
-        message = f"Batch complete: {max(0, self.progress_bar.value())} committed"
+        committed = max(0, self.progress_bar.value())
+        self._progress_committed = committed
+        if self.progress_bar.maximum() > 0:
+            self._progress_total = self.progress_bar.maximum()
+            self._has_run_progress = True
+        message = f"Batch complete: {committed} committed"
         self.status_label.setText(message)
         self.statusBar().showMessage(message)
+        self._sync_lifecycle_views()
         
         if cases and not self._closing:
             QMessageBox.information(
@@ -1998,6 +3182,7 @@ class CaseForgeWindow(QMainWindow):
         self.cancel_btn.setEnabled(False)
         self.status_label.setText(f"Error: {error}")
         self.statusBar().showMessage(f"Error: {error}")
+        self._sync_lifecycle_views()
         
         if not self._closing:
             QMessageBox.critical(self, "Generation Error", error)
@@ -2007,6 +3192,7 @@ class CaseForgeWindow(QMainWindow):
             return
         self._generation_state = "stopping"
         self.cancel_btn.setEnabled(False)
+        self._sync_lifecycle_views()
 
     def _on_generation_worker_finished(self):
         if self.sender() is not self._worker:
@@ -2018,8 +3204,9 @@ class CaseForgeWindow(QMainWindow):
             message = "Stopped locally. Server-side inference termination unconfirmed."
             self.status_label.setText(message)
             self.statusBar().showMessage(message)
-        self.generate_btn.setEnabled(not self._closing)
+        self.generate_btn.setEnabled(not self._closing and not self._state_unreadable)
         self.cancel_btn.setEnabled(False)
+        self._sync_lifecycle_views()
         if not self._closing:
             self.resume_combo.setEnabled(True)
             self.refresh_resume_btn.setEnabled(True)
@@ -2032,6 +3219,7 @@ class CaseForgeWindow(QMainWindow):
             self._generation_state = "stopping"
             self.status_label.setText("Stopping local generation...")
             self.cancel_btn.setEnabled(False)
+            self._sync_lifecycle_views()
             self._worker.stop()
     
     def _get_selected_cases(self) -> list[GeneratedCase]:
@@ -2167,17 +3355,35 @@ class CaseForgeWindow(QMainWindow):
             return
         self._closing = True
         self.generate_btn.setEnabled(False)
+        self.cancel_btn.setEnabled(False)
         self.generate_pack_button.setEnabled(False)
         self.test_connection_btn.setEnabled(False)
         self.save_provider_settings_btn.setEnabled(False)
         self.forget_api_key_btn.setEnabled(False)
         self.resume_btn.setEnabled(False)
         self.refresh_resume_btn.setEnabled(False)
+        if hasattr(self, "sidebar_stop_btn"):
+            self.sidebar_stop_btn.setEnabled(False)
+            self.sidebar_stop_btn.setVisible(False)
+        if self._worker in active_workers and self._generation_state != "stopping":
+            self._generation_state = "stopping"
+            self.status_label.setText("Stopping local generation...")
+        self._sync_lifecycle_views()
         for worker in active_workers:
             stop = getattr(worker, "stop", None)
             if callable(stop):
                 stop()
         event.ignore()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._update_responsive_layouts()
+        self._update_branding_logo_pixmap()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_responsive_layouts()
+        self._update_branding_logo_pixmap()
 
     def _finish_close_if_ready(self):
         if self._closing and all(worker is None or not worker.isRunning() for worker in (
@@ -2200,8 +3406,8 @@ def main():
     if not application_icon.isNull():
         app.setWindowIcon(application_icon)
     
-    # Set application style
-    app.setStyle("Fusion")
+    # Apply cohesive dark Fusion palette and stylesheet application-wide
+    apply_theme(app)
     
     window = CaseForgeWindow()
     window.show()
