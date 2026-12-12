@@ -17,6 +17,7 @@ from benchmark_case_generator.case_packs import (
     build_contested_claims_pack,
 )
 from benchmark_case_generator.client import ClientConfig, LEGACY_MAX_TOKENS
+from benchmark_case_generator.credentials import SecureCredentialStore
 from benchmark_case_generator.models import CasePlan, Difficulty, ExpectedConclusion, GeneratedCase
 from benchmark_case_generator.storage import GeneratorState, OutputManager
 from benchmark_case_generator.theme import BRANDING_GREEN, BRANDING_PURPLE
@@ -113,13 +114,41 @@ def wait_for_resume_run(window, qapp, run_id):
     )
 
 
+class _InMemoryKeyringBackend:
+    """Controlled credential backend so GUI tests never touch host OS vaults."""
+
+    def __init__(self):
+        self.entries: dict[tuple[str, str], str] = {}
+
+    def get_password(self, service: str, username: str):
+        return self.entries.get((service, username))
+
+    def set_password(self, service: str, username: str, password: str):
+        self.entries[(service, username)] = password
+
+    def delete_password(self, service: str, username: str):
+        if (service, username) not in self.entries:
+            from keyring.errors import PasswordDeleteError
+
+            raise PasswordDeleteError("No such password")
+        del self.entries[(service, username)]
+
+
 @pytest.fixture
 def window(qapp, monkeypatch, tmp_path):
     settings_path = tmp_path / "settings.json"
+    backend = _InMemoryKeyringBackend()
 
     monkeypatch.setattr(gui, "settings_file", lambda: settings_path)
     monkeypatch.setattr(gui, "default_output_dir", lambda: tmp_path / "generated_tests")
     monkeypatch.setattr(gui, "default_state_file", lambda: tmp_path / "generator_state.json")
+    monkeypatch.setattr(
+        gui,
+        "create_credential_store",
+        lambda: SecureCredentialStore(
+            backend=backend, backend_name="Test Vault"
+        ),
+    )
 
     def resolve_local(value):
         path = Path(value)

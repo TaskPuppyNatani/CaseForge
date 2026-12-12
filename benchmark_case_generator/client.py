@@ -5,7 +5,7 @@ import multiprocessing
 import time
 from collections.abc import Callable
 from typing import Optional, Any
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import requests
 
@@ -131,7 +131,7 @@ class ClientConfig:
     """Configuration for the API client."""
     base_url: str = "http://localhost:1234/v1"
     model: str = "qwen"
-    api_key: Optional[str] = None
+    api_key: Optional[str] = field(default=None, repr=False)
     api_key_env: Optional[str] = None
     timeout: int = 120
     temperature: float = 0.7
@@ -142,8 +142,17 @@ class ClientConfig:
 
     def __post_init__(self):
         self.validate_execution_settings()
+        if isinstance(self.api_key, str):
+            self.api_key = self.api_key.strip() or None
         if self.api_key is None and self.api_key_env:
-            self.api_key = os.environ.get(self.api_key_env)
+            env_value = os.environ.get(self.api_key_env)
+            self.api_key = env_value.strip() or None if isinstance(env_value, str) else None
+        if self.api_key is not None and any(
+            ord(ch) < 0x20 or ord(ch) == 0x7F for ch in self.api_key
+        ):
+            raise InferenceSettingsError(
+                "API key must not contain control characters or line breaks."
+            )
 
     def validate_execution_settings(self):
         if self.provider_profile not in ("openai-compatible", "strata"):

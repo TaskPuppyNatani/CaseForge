@@ -8,7 +8,6 @@ from pathlib import Path
 from datetime import datetime
 from typing import Optional
 from types import SimpleNamespace
-from urllib.parse import urlsplit
 
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -26,8 +25,28 @@ from benchmark_case_generator import __version__
 from benchmark_case_generator.client import (
     ClientConfig, InferenceSettingsError, LEGACY_MAX_TOKENS, ModelClient,
 )
+from benchmark_case_generator.credentials import (
+    CredentialScopeError,
+    CredentialStoreError,
+    CredentialStoreLockedError,
+    CredentialStoreUnavailableError,
+    DEFAULT_BASE_URL,
+    ResolvedCredential,
+    SecureCredentialStore,
+    build_persisted_settings,
+    normalize_endpoint_identity,
+    redact_secret,
+    resolve_credential,
+    sanitize_loaded_settings,
+)
 from benchmark_case_generator.diversity import DiversityTracker
-from benchmark_case_generator.storage import GeneratorState, OutputManager, StateRecoveryError, WriterLockError
+from benchmark_case_generator.storage import (
+    GeneratorState,
+    OutputManager,
+    StateRecoveryError,
+    WriterLockError,
+    _atomic_json_replace,
+)
 from benchmark_case_generator.lifecycle import GenerationControl, GenerationCancelled
 from benchmark_case_generator.generation import (
     CaseGenerator,
@@ -62,6 +81,11 @@ from benchmark_case_generator.theme import (
 )
 
 
+def create_credential_store() -> SecureCredentialStore:
+    """Create the default OS-backed credential store for the GUI."""
+    return SecureCredentialStore()
+
+
 def _case_generator(client, output_dir, state_file, languages, difficulties,
                     conclusion_distribution, max_retries, control=None):
     return CaseGenerator(
@@ -91,11 +115,9 @@ class ResumeDiscovery(QThread):
         except StateRecoveryError as error:
             # Storage errors are actionable. Mask any current key even if an
             # externally-created filename contains it.
-            self.error = str(error)
-            if config.api_key:
-                self.error = self.error.replace(config.api_key, "[redacted]")
+            self.error = redact_secret(str(error), config.api_key)
         except InferenceSettingsError as error:
-            self.error = str(error)
+            self.error = redact_secret(str(error), config.api_key)
         except ValueError:
             self.error = "Check the endpoint and generation settings, then refresh saved batches."
         except (OSError, RuntimeError):
@@ -163,10 +185,7 @@ class GenerationWorker(QThread):
         except GenerationCancelled:
             self.generation_stopped.emit()
         except Exception as e:
-            message = str(e)
-            if self.client_config.api_key:
-                message = message.replace(self.client_config.api_key, "[redacted]")
-            self.error_occurred.emit(message)
+            self.error_occurred.emit(redact_secret(str(e), self.client_config.api_key))
     
     def stop(self):
         self.control.request_stop()
@@ -216,7 +235,7 @@ class EvaluationPackWorker(QThread):
         except PackGenerationCancelled:
             self.cancelled.emit()
         except Exception as error:
-            self.error_occurred.emit(str(error))
+            self.error_occurred.emit(redact_secret(str(error), self.client_config.api_key))
 
     def stop(self):
         """Request cooperative cancellation at the next safe boundary."""
@@ -247,7 +266,7 @@ class ConnectionTester(QThread):
         except GenerationCancelled:
             return
         except InferenceSettingsError as error:
-            self.failure.emit(str(error))
+            self.failure.emit(redact_secret(str(error), self.client_config.api_key))
         except Exception:
             self.failure.emit("Connection test failed")
 
@@ -328,7 +347,7 @@ class EvaluationPackPreviewDialog(QDialog):
 class CaseForgeWindow(QMainWindow):
     """Main application window."""
     
-    def __init__(self):
+    def __init__(self, credential_store: Optional[SecureCredentialStore] = None):
         super().__init__()
         self.setWindowTitle("CaseForge - Benchmark Case Generator")
         self.setMinimumSize(1200, 800)
@@ -354,6 +373,20 @@ class CaseForgeWindow(QMainWindow):
         self._resume_timer.setInterval(120)
         self._resume_timer.timeout.connect(self._refresh_resume_runs)
         self._frozen_evaluation_pack: Optional[EvaluationPack] = None
+        self._credential_store = (
+            credential_store if credential_store is not None else create_credential_store()
+        )
+        self._stored_credential_endpoint: Optional[str] = None
+        self._stored_credential_checked_endpoint: Optional[str] = None
+        self._stored_credential_value: Optional[str] = None
+        self._credential_store_state = "not_saved"
+        self._credential_store_backend: Optional[str] = None
+        self._credential_store_message = ""
+        self._legacy_credential_notice = ""
+        self._credential_lookup_timer = QTimer(self)
+        self._credential_lookup_timer.setSingleShot(True)
+        self._credential_lookup_timer.setInterval(200)
+        self._credential_lookup_timer.timeout.connect(self._on_credential_lookup_timeout)
         
         # Load settings
         self._load_settings()
@@ -361,61 +394,81 @@ class CaseForgeWindow(QMainWindow):
         # Setup UI
         self._setup_ui()
         self._setup_status_bar()
+        self._sync_credential_for_current_endpoint(update_remember_checkbox=True)
         
         # Load existing cases
         self._load_existing_cases()
         self._watch_resume_settings()
         self._schedule_resume_refresh()
     
+    @staticmethod
+    def _default_settings() -> dict:
+        return {
+            "base_url": DEFAULT_BASE_URL,
+            "model": "qwen",
+            "api_key_env": "",
+            "provider_profile": "openai-compatible",
+            "reasoning_effort": None,
+            "reasoning_budget_tokens": None,
+            "max_tokens": LEGACY_MAX_TOKENS,
+            "output_dir": str(default_output_dir()),
+            "state_file": str(default_state_file()),
+            "count": 10,
+            "max_retries": 5,
+            "languages": [],
+            "difficulties": ["easy", "medium", "hard"],
+            "conclusion_bug": 0.40,
+            "conclusion_correct": 0.30,
+            "conclusion_unsupported": 0.15,
+            "conclusion_needs_context": 0.10,
+            "conclusion_intentional": 0.05,
+        }
+
     def _load_settings(self):
-        """Load saved settings."""
+        """Load saved settings while scrubbing any legacy credential fields."""
         settings_path = settings_file()
+        defaults = self._default_settings()
+        raw_settings = {}
         if settings_path.exists():
             try:
                 with open(settings_path, "r", encoding="utf-8") as f:
-                    self._settings = json.load(f)
+                    raw_settings = json.load(f)
             except (OSError, json.JSONDecodeError):
-                self._settings = {}
-        else:
-            self._settings = {}
+                raw_settings = {}
 
-        self._settings = {
-            **{
-                "base_url": "http://localhost:1234/v1",
-                "model": "qwen",
-                "api_key_env": "",
-                "provider_profile": "openai-compatible",
-                "reasoning_effort": None,
-                "reasoning_budget_tokens": None,
-                "max_tokens": LEGACY_MAX_TOKENS,
-                "output_dir": str(default_output_dir()),
-                "state_file": str(default_state_file()),
-                "count": 10,
-                "max_retries": 5,
-                "languages": [],
-                "difficulties": ["easy", "medium", "hard"],
-                "conclusion_bug": 0.40,
-                "conclusion_correct": 0.30,
-                "conclusion_unsupported": 0.15,
-                "conclusion_needs_context": 0.10,
-                "conclusion_intentional": 0.05,
-            },
-            **self._settings,
-        }
+        self._settings, scrubbed_legacy = sanitize_loaded_settings(raw_settings, defaults)
 
-        self._settings["output_dir"] = str(
-            resolve_user_path(self._settings["output_dir"])
-        )
-        self._settings["state_file"] = str(
-            resolve_user_path(self._settings["state_file"])
-        )
+        output_raw = self._settings.get("output_dir")
+        if not isinstance(output_raw, str) or not output_raw.strip():
+            output_raw = defaults["output_dir"]
+        state_raw = self._settings.get("state_file")
+        if not isinstance(state_raw, str) or not state_raw.strip():
+            state_raw = defaults["state_file"]
+
+        self._settings["output_dir"] = str(resolve_user_path(output_raw))
+        self._settings["state_file"] = str(resolve_user_path(state_raw))
+
+        if scrubbed_legacy:
+            try:
+                self._save_settings()
+            except OSError:
+                self._legacy_credential_notice = (
+                    "Legacy plaintext credential data in settings.json was ignored, "
+                    "but settings.json could not be rewritten. Remove it manually and "
+                    "enable Remember API key to store credentials securely."
+                )
+            else:
+                self._legacy_credential_notice = (
+                    "Legacy plaintext credential data was removed from settings.json. "
+                    "Re-enter your API key and enable Remember API key to store it securely."
+                )
     
     def _save_settings(self):
-        """Save current settings."""
-        settings_path = settings_file()
-        settings_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(settings_path, "w", encoding="utf-8") as f:
-            json.dump(self._settings, f, indent=2)
+        """Save current non-secret settings atomically using an explicit allowlist."""
+        persisted = build_persisted_settings(
+            self._settings, default_base_url=DEFAULT_BASE_URL
+        )
+        _atomic_json_replace(settings_file(), persisted)
     
     def _setup_ui(self):
         """Setup the main user interface."""
@@ -526,32 +579,82 @@ class CaseForgeWindow(QMainWindow):
         layout = QFormLayout(group)
         
         # Base URL
-        self.base_url_input = QLineEdit(self._settings.get("base_url", "http://localhost:1234/v1"))
-        self.base_url_input.setPlaceholderText("http://localhost:1234/v1")
+        self.base_url_input = QLineEdit(str(self._settings.get("base_url") or DEFAULT_BASE_URL))
+        self.base_url_input.setPlaceholderText(DEFAULT_BASE_URL)
+        self.base_url_input.textChanged.connect(self._on_base_url_changed)
+        self.base_url_input.editingFinished.connect(self._on_base_url_editing_finished)
         layout.addRow("API Endpoint:", self.base_url_input)
         
         # Model
-        self.model_input = QLineEdit(self._settings.get("model", "qwen"))
+        self.model_input = QLineEdit(str(self._settings.get("model") or "qwen"))
         self.model_input.setPlaceholderText("qwen")
         layout.addRow("Model ID:", self.model_input)
 
         # Direct graphical secret entry keeps normal users from needing to
-        # configure an environment variable. It is intentionally never saved
-        # to settings or passed to packaging metadata.
+        # configure an environment variable. Remembered credentials are stored
+        # only in a verified OS credential store, never in settings.json.
+        api_key_row = QWidget()
+        api_key_layout = QHBoxLayout(api_key_row)
+        api_key_layout.setContentsMargins(0, 0, 0, 0)
         self.api_key_input = QLineEdit()
         self.api_key_input.setEchoMode(QLineEdit.Password)
+        self.api_key_input.setClearButtonEnabled(True)
         self.api_key_input.setPlaceholderText("Optional API key")
-        layout.addRow("API Key:", self.api_key_input)
+        self.api_key_input.textChanged.connect(self._update_credential_status_ui)
+        self.toggle_api_key_btn = QPushButton("Show")
+        self.toggle_api_key_btn.setCheckable(True)
+        self.toggle_api_key_btn.setAccessibleName("Show or hide API key")
+        self.toggle_api_key_btn.toggled.connect(self._toggle_api_key_visibility)
+        api_key_layout.addWidget(self.api_key_input, 1)
+        api_key_layout.addWidget(self.toggle_api_key_btn)
+        layout.addRow("API Key:", api_key_row)
+
+        credential_controls_row = QWidget()
+        credential_controls_layout = QHBoxLayout(credential_controls_row)
+        credential_controls_layout.setContentsMargins(0, 0, 0, 0)
+        self.remember_api_key_cb = QCheckBox("Remember API key")
+        self.remember_api_key_cb.setToolTip(
+            "Save the API key securely in your native OS credential store for this endpoint. "
+            "API keys are never saved in plaintext settings."
+        )
+        self.remember_api_key_cb.toggled.connect(self._update_credential_status_ui)
+        self.forget_api_key_btn = QPushButton("Forget Saved Key")
+        self.forget_api_key_btn.setEnabled(False)
+        self.forget_api_key_btn.setToolTip(
+            "Remove the saved API key for the current endpoint from your OS credential store."
+        )
+        self.forget_api_key_btn.clicked.connect(self._forget_saved_api_key)
+        credential_controls_layout.addWidget(self.remember_api_key_cb)
+        credential_controls_layout.addStretch()
+        credential_controls_layout.addWidget(self.forget_api_key_btn)
+        layout.addRow("", credential_controls_row)
+
+        self.credential_status_label = QLabel()
+        self.credential_status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.credential_status_label.setWordWrap(True)
+        self.credential_status_label.setStyleSheet("color: #555555;")
+        layout.addRow("Credential:", self.credential_status_label)
         
         # API Key Env
-        self.api_key_env_input = QLineEdit(self._settings.get("api_key_env", ""))
+        self.api_key_env_input = QLineEdit(str(self._settings.get("api_key_env") or ""))
         self.api_key_env_input.setPlaceholderText("OPENAI_API_KEY (optional)")
+        self.api_key_env_input.textChanged.connect(self._update_credential_status_ui)
         layout.addRow("API Key Env Var:", self.api_key_env_input)
         
-        # Test Connection button
+        # Save Configuration and Test Connection buttons
+        provider_actions_row = QWidget()
+        provider_actions_layout = QHBoxLayout(provider_actions_row)
+        provider_actions_layout.setContentsMargins(0, 0, 0, 0)
+        self.save_provider_settings_btn = QPushButton("Save Configuration")
+        self.save_provider_settings_btn.setToolTip(
+            "Save provider settings and, if Remember API key is enabled, store or replace the API key securely."
+        )
+        self.save_provider_settings_btn.clicked.connect(self._save_provider_settings)
         self.test_connection_btn = QPushButton("Test Connection")
         self.test_connection_btn.clicked.connect(self._test_connection)
-        layout.addRow("", self.test_connection_btn)
+        provider_actions_layout.addWidget(self.save_provider_settings_btn)
+        provider_actions_layout.addWidget(self.test_connection_btn)
+        layout.addRow("", provider_actions_row)
         
         # Connection status
         self.connection_status = QLabel("Not tested")
@@ -760,8 +863,11 @@ class CaseForgeWindow(QMainWindow):
             return
         pack_id = self.builtin_pack_combo.currentData()
         try:
+            normalize_endpoint_identity(self.base_url_input.text())
             pack = get_builtin_evaluation_pack(pack_id)
-            config = self._get_client_config(include_inference_settings=False)
+            config = self._get_client_config(
+                include_inference_settings=False, retry_locked=True
+            )
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "Pack Generation Failed", str(error))
             return
@@ -974,9 +1080,498 @@ class CaseForgeWindow(QMainWindow):
     def _setup_status_bar(self):
         """Setup the status bar."""
         self.statusBar().showMessage("Ready")
+
+    def _toggle_api_key_visibility(self, visible: bool):
+        """Toggle masked vs visible API key entry."""
+        self.api_key_input.setEchoMode(QLineEdit.Normal if visible else QLineEdit.Password)
+        self.toggle_api_key_btn.setText("Hide" if visible else "Show")
+
+    def _current_canonical_endpoint(self) -> Optional[str]:
+        """Return normalized endpoint identity or None if invalid."""
+        try:
+            return normalize_endpoint_identity(self.base_url_input.text())
+        except CredentialScopeError:
+            return None
+
+    def _clear_loaded_stored_credential(self):
+        """Clear any in-memory remembered credential retrieved for a prior endpoint."""
+        self._stored_credential_endpoint = None
+        self._stored_credential_value = None
+
+    def _on_base_url_changed(self):
+        """Immediately dissociate prior endpoint credentials when the URL changes."""
+        canonical = self._current_canonical_endpoint()
+        if canonical is None:
+            self._credential_lookup_timer.stop()
+            self._clear_loaded_stored_credential()
+            self._stored_credential_checked_endpoint = None
+            self._current_config = None
+            self._credential_store_state = "invalid_endpoint"
+            self._credential_store_message = (
+                "Enter a valid http:// or https:// API endpoint URL "
+                "(without credentials, query, or fragment) to use remembered API keys."
+            )
+            if not self.api_key_input.text().strip():
+                self.remember_api_key_cb.blockSignals(True)
+                self.remember_api_key_cb.setChecked(False)
+                self.remember_api_key_cb.blockSignals(False)
+            self._update_credential_status_ui()
+            return
+
+        if (
+            canonical == self._stored_credential_checked_endpoint
+            and (
+                self._stored_credential_endpoint is None
+                or canonical == self._stored_credential_endpoint
+            )
+        ):
+            self._update_credential_status_ui()
+            return
+
+        self._clear_loaded_stored_credential()
+        self._stored_credential_checked_endpoint = None
+        self._current_config = None
+        if self._credential_store_state in ("saved", "locked", "error", "invalid_endpoint"):
+            self._credential_store_state = "not_saved"
+            self._credential_store_message = ""
+        if not self.api_key_input.text().strip():
+            self.remember_api_key_cb.blockSignals(True)
+            self.remember_api_key_cb.setChecked(False)
+            self.remember_api_key_cb.blockSignals(False)
+        self._update_credential_status_ui()
+        if not self._closing:
+            self._credential_lookup_timer.start()
+
+    def _on_base_url_editing_finished(self):
+        if self._credential_lookup_timer.isActive() and not self._closing:
+            self._credential_lookup_timer.stop()
+            self._sync_credential_for_current_endpoint(update_remember_checkbox=True)
+
+    def _on_credential_lookup_timeout(self):
+        if not self._closing:
+            self._sync_credential_for_current_endpoint(update_remember_checkbox=True)
+
+    def _sync_credential_for_current_endpoint(
+        self,
+        *,
+        retry_locked: bool = False,
+        update_remember_checkbox: bool = False,
+    ):
+        """Synchronize remembered credential state for the active normalized endpoint."""
+        self._credential_lookup_timer.stop()
+        try:
+            canonical = normalize_endpoint_identity(self.base_url_input.text())
+        except CredentialScopeError as error:
+            self._clear_loaded_stored_credential()
+            self._stored_credential_checked_endpoint = None
+            self._credential_store_state = "invalid_endpoint"
+            self._credential_store_message = str(error)
+            self._update_credential_status_ui()
+            return
+
+        if (
+            self._stored_credential_checked_endpoint == canonical
+            and not (retry_locked and self._credential_store_state == "locked")
+        ):
+            self._update_credential_status_ui()
+            return
+
+        self._clear_loaded_stored_credential()
+        info = self._credential_store.probe()
+        if not info.available:
+            self._stored_credential_checked_endpoint = canonical
+            self._credential_store_backend = None
+            self._credential_store_state = "unavailable"
+            self._credential_store_message = info.reason
+        else:
+            self._credential_store_backend = info.backend_name
+            try:
+                secret = self._credential_store.get_api_key(canonical)
+            except CredentialStoreLockedError as error:
+                self._stored_credential_checked_endpoint = canonical
+                self._credential_store_state = "locked"
+                self._credential_store_message = str(error)
+            except CredentialStoreUnavailableError as error:
+                self._stored_credential_checked_endpoint = canonical
+                self._credential_store_backend = None
+                self._credential_store_state = "unavailable"
+                self._credential_store_message = str(error)
+            except CredentialStoreError as error:
+                self._stored_credential_checked_endpoint = canonical
+                self._credential_store_state = "error"
+                self._credential_store_message = str(error)
+            else:
+                self._stored_credential_checked_endpoint = canonical
+                if secret:
+                    self._stored_credential_endpoint = canonical
+                    self._stored_credential_value = secret
+                    self._credential_store_state = "saved"
+                    self._credential_store_message = ""
+                else:
+                    self._credential_store_state = "not_saved"
+                    self._credential_store_message = ""
+
+        if update_remember_checkbox:
+            self.remember_api_key_cb.blockSignals(True)
+            if self._credential_store_state == "saved":
+                self.remember_api_key_cb.setChecked(True)
+            elif self._credential_store_state == "unavailable":
+                self.remember_api_key_cb.setChecked(False)
+            elif not self.api_key_input.text().strip():
+                self.remember_api_key_cb.setChecked(False)
+            self.remember_api_key_cb.blockSignals(False)
+        elif (
+            self._credential_store_state == "saved"
+            and not self.api_key_input.text().strip()
+        ):
+            self.remember_api_key_cb.blockSignals(True)
+            self.remember_api_key_cb.setChecked(True)
+            self.remember_api_key_cb.blockSignals(False)
+
+        self._update_credential_status_ui()
+
+    def _resolve_active_credential(self, *, retry_locked: bool = False) -> ResolvedCredential:
+        """Resolve active credential strictly scoped to the current endpoint."""
+        self._sync_credential_for_current_endpoint(retry_locked=retry_locked)
+        canonical = self._current_canonical_endpoint()
+        remembered = (
+            self._stored_credential_value
+            if canonical is not None and self._stored_credential_endpoint == canonical
+            else None
+        )
+        return resolve_credential(
+            session_api_key=self.api_key_input.text(),
+            remembered_api_key=remembered,
+            api_key_env=self.api_key_env_input.text(),
+            canonical_endpoint=canonical,
+        )
+
+    def _active_secrets_for_redaction(self, extra: Optional[str] = None) -> tuple[Optional[str], ...]:
+        env_name = self.api_key_env_input.text().strip()
+        env_secret = os.environ.get(env_name) if env_name else None
+        return (
+            extra,
+            self.api_key_input.text().strip() or None,
+            self._stored_credential_value,
+            env_secret,
+        )
+
+    def _update_credential_status_ui(self):
+        """Update credential status indicator, placeholder, and control states."""
+        state = self._credential_store_state
+        store_usable = state not in ("unavailable", "invalid_endpoint")
+        self.remember_api_key_cb.setEnabled(store_usable)
+        if state == "unavailable" and self.remember_api_key_cb.isChecked():
+            self.remember_api_key_cb.blockSignals(True)
+            self.remember_api_key_cb.setChecked(False)
+            self.remember_api_key_cb.blockSignals(False)
+        self.forget_api_key_btn.setEnabled(
+            state in ("saved", "locked", "error")
+            or (self._stored_credential_value is not None and state != "invalid_endpoint")
+        )
+
+        if state == "saved":
+            self.api_key_input.setPlaceholderText("Saved key active — enter new key to replace")
+        else:
+            self.api_key_input.setPlaceholderText("Optional API key")
+
+        canonical = self._current_canonical_endpoint()
+        remembered = (
+            self._stored_credential_value
+            if canonical is not None and self._stored_credential_endpoint == canonical
+            else None
+        )
+        resolved = resolve_credential(
+            session_api_key=self.api_key_input.text(),
+            remembered_api_key=remembered,
+            api_key_env=self.api_key_env_input.text(),
+            canonical_endpoint=canonical,
+        )
+        env_name = self.api_key_env_input.text().strip()
+        backend_label = self._credential_store_backend or "OS credential store"
+
+        parts: list[str] = []
+        if resolved.source == "session":
+            if self.remember_api_key_cb.isChecked() and store_usable:
+                if state == "saved":
+                    parts.append("Unsaved session key entered (save configuration to replace saved key).")
+                else:
+                    parts.append("Unsaved session key entered (save configuration to remember securely).")
+            elif state == "saved":
+                parts.append(
+                    f"Using unsaved session key (overrides key saved in {backend_label}; not saved)."
+                )
+            else:
+                parts.append("Using unsaved session key (session only, not saved).")
+        elif resolved.source == "remembered":
+            suffix = (
+                " (remains saved until you click Forget Saved Key)"
+                if not self.remember_api_key_cb.isChecked()
+                else ""
+            )
+            if env_name and os.environ.get(env_name, "").strip():
+                parts.append(
+                    f"Saved in {backend_label} for this endpoint (overrides env var {env_name}){suffix}."
+                )
+            else:
+                parts.append(f"Saved in {backend_label} for this endpoint{suffix}.")
+        elif resolved.source == "env":
+            parts.append(f"Not saved. Using environment variable {resolved.env_var}.")
+        elif state == "locked":
+            parts.append("Credential status unavailable while the OS credential store is locked.")
+        elif state == "error":
+            parts.append("Credential status unavailable due to an OS credential store error.")
+        else:
+            if env_name:
+                parts.append(
+                    f"Not saved. Environment variable {env_name} is not set (unauthenticated)."
+                )
+            else:
+                parts.append("Not saved (unauthenticated requests allowed).")
+
+        if state in ("unavailable", "locked", "error", "invalid_endpoint") and self._credential_store_message:
+            parts.append(self._credential_store_message)
+
+        if self._legacy_credential_notice:
+            parts.append(self._legacy_credential_notice)
+
+        self.credential_status_label.setText("\n".join(parts))
+
+    def _collect_non_secret_settings(self, client_config: ClientConfig, *, output_dir: Optional[str] = None):
+        """Sync in-memory non-secret settings from current UI controls."""
+        resolved_output = output_dir or str(
+            resolve_user_path(self.output_dir_input.text().strip() or default_output_dir())
+        )
+        self._settings["base_url"] = self.base_url_input.text().strip()
+        self._settings["model"] = self.model_input.text().strip()
+        self._settings["api_key_env"] = self.api_key_env_input.text().strip()
+        self._settings.update(
+            provider_profile=client_config.provider_profile,
+            reasoning_effort=client_config.reasoning_effort,
+            reasoning_budget_tokens=client_config.reasoning_budget_tokens,
+            max_tokens=client_config.max_tokens,
+        )
+        self._settings["output_dir"] = resolved_output
+        self._settings["state_file"] = str(
+            resolve_user_path(self._settings.get("state_file", default_state_file()))
+        )
+        self._settings["count"] = self.count_spin.value()
+        self._settings["max_retries"] = self.retries_spin.value()
+        self._settings["languages"] = self._get_languages() or []
+        self._settings["difficulties"] = [d.value for d in self._get_difficulties()]
+        self._settings["conclusion_bug"] = self.bug_ratio_spin.value() / 100.0
+        self._settings["conclusion_correct"] = self.correct_ratio_spin.value() / 100.0
+        self._settings["conclusion_unsupported"] = self.unsupported_ratio_spin.value() / 100.0
+        self._settings["conclusion_needs_context"] = self.needs_context_ratio_spin.value() / 100.0
+        self._settings["conclusion_intentional"] = self.intentional_ratio_spin.value() / 100.0
+
+    def _store_remembered_key_if_requested(
+        self,
+        canonical: str,
+        *,
+        for_generation: bool = False,
+    ) -> tuple[bool, bool]:
+        """Store or replace the typed API key when Remember API key is checked.
+
+        Returns ``(ok, saved_new_key)``. Never falls back to plaintext storage.
+        """
+        if not self.remember_api_key_cb.isChecked():
+            return True, False
+        entered_key = self.api_key_input.text().strip()
+        if not entered_key:
+            return True, False
+
+        try:
+            self._credential_store.set_api_key(canonical, entered_key)
+        except ValueError as error:
+            if not self._closing:
+                QMessageBox.warning(self, "Invalid API Key", str(error))
+            return False, False
+        except CredentialStoreUnavailableError as error:
+            self._clear_loaded_stored_credential()
+            self._credential_store_backend = None
+            self._credential_store_state = "unavailable"
+            self._credential_store_message = str(error)
+            self._stored_credential_checked_endpoint = canonical
+            self.remember_api_key_cb.blockSignals(True)
+            self.remember_api_key_cb.setChecked(False)
+            self.remember_api_key_cb.blockSignals(False)
+            self._update_credential_status_ui()
+            if not self._closing:
+                suffix = (
+                    "\n\nRemember API key has been turned off. Start generation again to use "
+                    "your entered key for this session only."
+                    if for_generation
+                    else "\n\nNon-secret settings were saved. Your entered API key remains active "
+                    "for this session only."
+                )
+                QMessageBox.warning(self, "Secure Credential Storage", f"{error}{suffix}")
+            return False, False
+        except CredentialStoreLockedError as error:
+            self._credential_store_state = "locked"
+            self._credential_store_message = str(error)
+            self._stored_credential_checked_endpoint = canonical
+            if for_generation:
+                self.remember_api_key_cb.blockSignals(True)
+                self.remember_api_key_cb.setChecked(False)
+                self.remember_api_key_cb.blockSignals(False)
+            self._update_credential_status_ui()
+            if not self._closing:
+                suffix = (
+                    "\n\nRemember API key has been turned off. Unlock your OS keyring to save it, "
+                    "or start generation again for session-only authentication."
+                    if for_generation
+                    else "\n\nNon-secret settings were saved. Your entered API key remains active "
+                    "for this session only."
+                )
+                QMessageBox.warning(self, "Secure Credential Storage", f"{error}{suffix}")
+            return False, False
+        except CredentialStoreError as error:
+            self._credential_store_state = "error"
+            self._credential_store_message = str(error)
+            self._stored_credential_checked_endpoint = canonical
+            if for_generation:
+                self.remember_api_key_cb.blockSignals(True)
+                self.remember_api_key_cb.setChecked(False)
+                self.remember_api_key_cb.blockSignals(False)
+            self._update_credential_status_ui()
+            if not self._closing:
+                suffix = (
+                    "\n\nRemember API key has been turned off. Start generation again to use "
+                    "your entered key for this session only."
+                    if for_generation
+                    else "\n\nNon-secret settings were saved. Your entered API key remains active "
+                    "for this session only."
+                )
+                QMessageBox.warning(self, "Secure Credential Storage", f"{error}{suffix}")
+            return False, False
+
+        info = self._credential_store.probe()
+        self._credential_store_backend = info.backend_name
+        self._stored_credential_endpoint = canonical
+        self._stored_credential_checked_endpoint = canonical
+        self._stored_credential_value = entered_key
+        self._credential_store_state = "saved"
+        self._credential_store_message = ""
+        self._legacy_credential_notice = ""
+        self.api_key_input.clear()
+        self.toggle_api_key_btn.setChecked(False)
+        self._update_credential_status_ui()
+        return True, True
+
+    def _save_provider_settings(self) -> bool:
+        """Save non-secret provider settings and optionally remember the API key."""
+        try:
+            canonical = normalize_endpoint_identity(self.base_url_input.text())
+        except CredentialScopeError as error:
+            if not self._closing:
+                QMessageBox.warning(self, "Validation Error", str(error))
+            return False
+
+        try:
+            config = self._get_client_config(include_credentials=False)
+        except InferenceSettingsError as error:
+            if not self._closing:
+                QMessageBox.warning(self, "Inference Settings", str(error))
+            return False
+
+        self._collect_non_secret_settings(config)
+        try:
+            self._save_settings()
+        except OSError as error:
+            if not self._closing:
+                QMessageBox.warning(
+                    self,
+                    "Save Configuration Failed",
+                    f"Could not save settings.json: {error}",
+                )
+            return False
+
+        ok, saved_key = self._store_remembered_key_if_requested(
+            canonical, for_generation=False
+        )
+        if not ok:
+            return False
+
+        if self.remember_api_key_cb.isChecked() and not saved_key:
+            self._sync_credential_for_current_endpoint(retry_locked=True)
+            if self._credential_store_state == "saved":
+                self.statusBar().showMessage(
+                    "Provider configuration saved (remembered API key unchanged)."
+                )
+            else:
+                self.statusBar().showMessage(
+                    "Provider configuration saved. Enter an API key to remember one for this endpoint."
+                )
+        elif saved_key:
+            self.statusBar().showMessage(
+                "Provider configuration and API key saved securely."
+            )
+        else:
+            self._update_credential_status_ui()
+            self.statusBar().showMessage("Provider configuration saved.")
+        return True
+
+    def _forget_saved_api_key(self) -> bool:
+        """Remove any saved API key for the current endpoint from secure storage."""
+        try:
+            canonical = normalize_endpoint_identity(self.base_url_input.text())
+        except CredentialScopeError as error:
+            if not self._closing:
+                QMessageBox.warning(self, "Forget Saved Key", str(error))
+            return False
+
+        try:
+            removed = self._credential_store.delete_api_key(canonical)
+        except CredentialStoreLockedError as error:
+            self._credential_store_state = "locked"
+            self._credential_store_message = str(error)
+            self._update_credential_status_ui()
+            if not self._closing:
+                QMessageBox.warning(self, "Forget Saved Key", str(error))
+            return False
+        except CredentialStoreUnavailableError as error:
+            self._clear_loaded_stored_credential()
+            self._credential_store_backend = None
+            self._credential_store_state = "unavailable"
+            self._credential_store_message = str(error)
+            self._update_credential_status_ui()
+            if not self._closing:
+                QMessageBox.warning(self, "Forget Saved Key", str(error))
+            return False
+        except CredentialStoreError as error:
+            self._credential_store_state = "error"
+            self._credential_store_message = str(error)
+            self._update_credential_status_ui()
+            if not self._closing:
+                QMessageBox.warning(self, "Forget Saved Key", str(error))
+            return False
+
+        self._clear_loaded_stored_credential()
+        self._current_config = None
+        self._stored_credential_checked_endpoint = canonical
+        self._credential_store_state = "not_saved"
+        self._credential_store_message = ""
+        self._legacy_credential_notice = ""
+        self.api_key_input.clear()
+        self.toggle_api_key_btn.setChecked(False)
+        self.remember_api_key_cb.blockSignals(True)
+        self.remember_api_key_cb.setChecked(False)
+        self.remember_api_key_cb.blockSignals(False)
+        self._update_credential_status_ui()
+        self.statusBar().showMessage(
+            "Saved API key forgotten." if removed else "No saved API key was stored for this endpoint."
+        )
+        return True
     
-    def _get_client_config(self, *, include_inference_settings=True) -> ClientConfig:
-        """Get current client configuration."""
+    def _get_client_config(
+        self,
+        *,
+        include_inference_settings: bool = True,
+        retry_locked: bool = False,
+        include_credentials: bool = True,
+    ) -> ClientConfig:
+        """Get current client configuration with endpoint-scoped credential resolution."""
         def token_value(field, label):
             value = field.text().strip()
             if not value:
@@ -996,11 +1591,18 @@ class CaseForgeWindow(QMainWindow):
                 reasoning_budget_tokens=token_value(self.thinking_budget_input, "Thinking budget"),
                 max_tokens=token_value(self.max_output_tokens_input, "Maximum output tokens"),
             )
+        if include_credentials:
+            resolved = self._resolve_active_credential(retry_locked=retry_locked)
+            api_key = resolved.api_key
+            api_key_env = self.api_key_env_input.text().strip() or None
+        else:
+            api_key = None
+            api_key_env = None
         return ClientConfig(
             base_url=self.base_url_input.text().strip(),
             model=self.model_input.text().strip(),
-            api_key=self.api_key_input.text().strip() or None,
-            api_key_env=self.api_key_env_input.text().strip() or None,
+            api_key=api_key,
+            api_key_env=api_key_env,
             **inference_settings,
         )
     
@@ -1036,7 +1638,12 @@ class CaseForgeWindow(QMainWindow):
         if self._tester is not None or self._closing:
             return
         try:
-            config = self._get_client_config()
+            normalize_endpoint_identity(self.base_url_input.text())
+        except CredentialScopeError as error:
+            QMessageBox.warning(self, "Validation Error", str(error))
+            return
+        try:
+            config = self._get_client_config(retry_locked=True)
         except InferenceSettingsError as error:
             QMessageBox.warning(self, "Inference Settings", str(error))
             return
@@ -1088,7 +1695,15 @@ class CaseForgeWindow(QMainWindow):
         if dir_path:
             self.output_dir_input.setText(dir_path)
             self._settings["output_dir"] = str(resolve_user_path(dir_path))
-            self._save_settings()
+            try:
+                self._save_settings()
+            except OSError as error:
+                if not self._closing:
+                    QMessageBox.warning(
+                        self,
+                        "Save Settings Failed",
+                        f"Could not save settings.json: {error}",
+                    )
     
     def _load_existing_cases(self):
         """Load existing cases from state file."""
@@ -1126,9 +1741,17 @@ class CaseForgeWindow(QMainWindow):
         item = self.cases_table.item(row, 0)
         item.setData(Qt.UserRole, case)
 
-    def _generation_options(self):
+    def _generation_options(
+        self,
+        *,
+        retry_locked: bool = False,
+        include_credentials: bool = True,
+    ):
         return dict(
-            client_config=self._get_client_config(),
+            client_config=self._get_client_config(
+                retry_locked=retry_locked,
+                include_credentials=include_credentials,
+            ),
             output_dir=str(resolve_user_path(self.output_dir_input.text().strip() or default_output_dir())),
             state_file=str(resolve_user_path(self._settings.get("state_file", default_state_file()))),
             languages=self._get_languages(),
@@ -1166,7 +1789,7 @@ class CaseForgeWindow(QMainWindow):
         self._resume_timer.stop()
         self.resume_btn.setEnabled(False)
         try:
-            options = self._generation_options()
+            options = self._generation_options(include_credentials=False)
         except ValueError as error:
             self._resume_runs.clear()
             self.resume_combo.clear()
@@ -1201,7 +1824,7 @@ class CaseForgeWindow(QMainWindow):
         self.resume_combo.clear()
         self.resume_combo.addItem("Select a saved batch", None)
         compatible = []
-        key = scan.options["client_config"].api_key
+        secrets = self._active_secrets_for_redaction(scan.options["client_config"].api_key)
         for run in scan.runs:
             remaining = run["total"] - run["completed"]
             label = (f'{run["run_id"][:8]} · {run["completed"]}/{run["total"]} committed'
@@ -1212,7 +1835,7 @@ class CaseForgeWindow(QMainWindow):
                 label += " · Settings differ"
             else:
                 compatible.append(run["run_id"])
-            self.resume_combo.addItem(label.replace(key, "[redacted]") if key else label, run["run_id"])
+            self.resume_combo.addItem(redact_secret(label, *secrets), run["run_id"])
         if selected in self._resume_runs:
             self.resume_combo.setCurrentIndex(self.resume_combo.findData(selected))
         elif len(compatible) == 1:
@@ -1220,7 +1843,7 @@ class CaseForgeWindow(QMainWindow):
         self.resume_combo.blockSignals(False)
         self._update_resume_control()
         if scan.error:
-            self.resume_status.setText(scan.error)
+            self.resume_status.setText(redact_secret(scan.error, *secrets))
 
     def _update_resume_control(self):
         run = self._resume_runs.get(self.resume_combo.currentData())
@@ -1243,8 +1866,9 @@ class CaseForgeWindow(QMainWindow):
         else:
             details.append(run["incompatibility"] or "Compatible with current settings.")
         message = "\n".join(details)
-        key = self.api_key_input.text().strip() or os.environ.get(self.api_key_env_input.text().strip())
-        self.resume_status.setText(message.replace(key, "[redacted]") if key else message)
+        self.resume_status.setText(
+            redact_secret(message, *self._active_secrets_for_redaction())
+        )
 
     def _resume_generation(self):
         run = self._resume_runs.get(self.resume_combo.currentData())
@@ -1259,40 +1883,44 @@ class CaseForgeWindow(QMainWindow):
         if self._worker is not None or self._resume_scan is not None or self._closing or self._state_unreadable:
             return
         try:
-            endpoint = urlsplit(self.base_url_input.text().strip())
-            if endpoint.username is not None or endpoint.password is not None or endpoint.query or endpoint.fragment:
-                raise ValueError
-        except ValueError:
-            QMessageBox.warning(self, "Validation Error", "Remove credentials, query, and fragment from the endpoint URL before starting.")
+            canonical = normalize_endpoint_identity(self.base_url_input.text())
+        except CredentialScopeError as error:
+            QMessageBox.warning(self, "Validation Error", str(error))
             return
         try:
-            options = self._generation_options()
+            # Validate non-secret generation options before touching the credential store
+            # so invalid settings never trigger an OS keyring prompt or save.
+            self._generation_options(include_credentials=False)
         except ValueError as error:
             QMessageBox.warning(self, "Validation Error", str(error))
             return
 
-        # Save settings
-        self._settings["base_url"] = self.base_url_input.text().strip()
-        self._settings["model"] = self.model_input.text().strip()
-        self._settings["api_key_env"] = self.api_key_env_input.text().strip()
+        if self.remember_api_key_cb.isChecked() and self.api_key_input.text().strip():
+            ok, _ = self._store_remembered_key_if_requested(
+                canonical, for_generation=True
+            )
+            if not ok:
+                return
+
+        try:
+            options = self._generation_options(retry_locked=True)
+        except ValueError as error:
+            QMessageBox.warning(self, "Validation Error", str(error))
+            return
+
+        # Save non-secret settings (credentials are never written to settings.json)
         config = options["client_config"]
-        self._settings.update(
-            provider_profile=config.provider_profile, reasoning_effort=config.reasoning_effort,
-            reasoning_budget_tokens=config.reasoning_budget_tokens, max_tokens=config.max_tokens,
-        )
-        self._settings["output_dir"] = options["output_dir"]
+        self._collect_non_secret_settings(config, output_dir=options["output_dir"])
         self.output_dir_input.setText(self._settings["output_dir"])
-        self._settings["state_file"] = options["state_file"]
-        self._settings["count"] = self.count_spin.value()
-        self._settings["max_retries"] = self.retries_spin.value()
-        self._settings["languages"] = self._get_languages() or []
-        self._settings["difficulties"] = [d.value for d in self._get_difficulties()]
-        self._settings["conclusion_bug"] = self.bug_ratio_spin.value() / 100.0
-        self._settings["conclusion_correct"] = self.correct_ratio_spin.value() / 100.0
-        self._settings["conclusion_unsupported"] = self.unsupported_ratio_spin.value() / 100.0
-        self._settings["conclusion_needs_context"] = self.needs_context_ratio_spin.value() / 100.0
-        self._settings["conclusion_intentional"] = self.intentional_ratio_spin.value() / 100.0
-        self._save_settings()
+        try:
+            self._save_settings()
+        except OSError as error:
+            QMessageBox.warning(
+                self,
+                "Save Settings Failed",
+                f"Could not save settings.json: {error}",
+            )
+            return
 
         self._resume_timer.stop()
         self._current_config = options["client_config"]
@@ -1384,6 +2012,7 @@ class CaseForgeWindow(QMainWindow):
         if self.sender() is not self._worker:
             return
         self._worker = None
+        self._current_config = None
         if self._generation_state == "stopping":
             self._generation_state = "stopped"
             message = "Stopped locally. Server-side inference termination unconfirmed."
@@ -1521,6 +2150,7 @@ class CaseForgeWindow(QMainWindow):
             self._resume_scan,
         ]
         self._resume_timer.stop()
+        self._credential_lookup_timer.stop()
         active_workers = [
             worker
             for worker in workers
@@ -1531,12 +2161,16 @@ class CaseForgeWindow(QMainWindow):
 
         if not active_workers:
             self._closing = True
+            self._clear_loaded_stored_credential()
+            self._current_config = None
             event.accept()
             return
         self._closing = True
         self.generate_btn.setEnabled(False)
         self.generate_pack_button.setEnabled(False)
         self.test_connection_btn.setEnabled(False)
+        self.save_provider_settings_btn.setEnabled(False)
+        self.forget_api_key_btn.setEnabled(False)
         self.resume_btn.setEnabled(False)
         self.refresh_resume_btn.setEnabled(False)
         for worker in active_workers:
@@ -1549,6 +2183,8 @@ class CaseForgeWindow(QMainWindow):
         if self._closing and all(worker is None or not worker.isRunning() for worker in (
             self._worker, self._pack_worker, self._tester, self._resume_scan,
         )):
+            self._clear_loaded_stored_credential()
+            self._current_config = None
             self.close()
 
 
